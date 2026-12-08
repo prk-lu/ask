@@ -1,6 +1,6 @@
 # ask
 
-Terminal chat for a local LLM that can search the web and check live weather.
+Terminal chat for a local LLM that can search the web.
 
 ## Motivation
 I wanted to run an AI model on my own homelab. Local models don't know anything recent, so I built a tool that lets the model search the web when it needs to.
