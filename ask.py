@@ -1,17 +1,25 @@
 #!/usr/bin/env python3
-"""ask: chat with a local Ollama model that decides when to search the web.
+"""ask: chat with a local Ollama model that can search the web and check the weather.
 
-  ask                 start a chat  (type /s question to force a search)
-  ask "question"      ask one question and exit
-  ask -s "question"   ask one question, always searching first
+  ask                          start a chat
+  ask "question"               ask one question and exit
+  ask -s "question"            always search the web first
+  ask -m MODEL ...             use a specific model this time
+
+In chat:  /s question   force a web search      /model        list models
+          /model NAME   switch (pulls if new)   /ctx N        set context length
+          /ps           what's loaded, GPU %    /clear        reset conversation
+          /help         show this               /bye          quit
 """
 import datetime, json, os, readline, sys
 import requests
 from ddgs import DDGS
 
-MODEL = os.getenv("ASK_MODEL", "gemma-plain")
-URL = "http://127.0.0.1:11434/api/chat"
-MAX_SEARCHES = 5  # per question, so it can't loop forever
+OLLAMA = "http://127.0.0.1:11434"
+CONFIG = os.path.expanduser("~/.config/ask/config.json")
+MAX_TOOL_ROUNDS = 5  # per question, so it can't loop forever
+
+STATE = {"model": "gemma-plain", "ctx": 8192, "tools": True}
 
 TOOLS = [{
     "type": "function",
@@ -44,6 +52,97 @@ WEATHER_CODES = {0: "clear", 1: "mostly clear", 2: "partly cloudy", 3: "overcast
                  75: "heavy snow", 80: "rain showers", 81: "rain showers", 82: "heavy showers",
                  95: "thunderstorm"}
 
+
+# ---------- settings ----------
+
+def load_config():
+    try:
+        with open(CONFIG) as f:
+            STATE.update({k: v for k, v in json.load(f).items() if k in ("model", "ctx")})
+    except (OSError, ValueError):
+        pass
+    if os.getenv("ASK_MODEL"):
+        STATE["model"] = os.environ["ASK_MODEL"]
+
+
+def save_config():
+    os.makedirs(os.path.dirname(CONFIG), exist_ok=True)
+    with open(CONFIG, "w") as f:
+        json.dump({"model": STATE["model"], "ctx": STATE["ctx"]}, f)
+
+
+# ---------- Ollama model management ----------
+
+def installed_models():
+    r = requests.get(f"{OLLAMA}/api/tags", timeout=10)
+    r.raise_for_status()
+    return r.json().get("models", [])
+
+
+def supports_tools(name):
+    """Ask Ollama whether the model can call tools. Assume yes if Ollama doesn't say."""
+    try:
+        r = requests.post(f"{OLLAMA}/api/show", json={"model": name}, timeout=10)
+        caps = r.json().get("capabilities")
+        return True if caps is None else "tools" in caps
+    except (requests.RequestException, ValueError):
+        return True
+
+
+def pull(name):
+    print(f"downloading {name} ...")
+    with requests.post(f"{OLLAMA}/api/pull", json={"model": name, "stream": True},
+                       stream=True, timeout=None) as r:
+        for line in r.iter_lines():
+            if not line:
+                continue
+            msg = json.loads(line)
+            if "error" in msg:
+                print(f"\nerror: {msg['error']}")
+                return False
+            done, total = msg.get("completed"), msg.get("total")
+            status = msg.get("status", "")
+            if done and total:
+                print(f"\r{status[:30]:30} {done / total:6.1%} of {total / 1e9:.1f} GB", end="", flush=True)
+            else:
+                print(f"\r{status[:60]:60}", end="", flush=True)
+    print()
+    return True
+
+
+def use_model(name):
+    names = [m["name"] for m in installed_models()]
+    if name not in names and f"{name}:latest" not in names:
+        if input(f"{name} isn't downloaded. Download it now? [y/N] ").strip().lower() != "y":
+            return
+        if not pull(name):
+            return
+    STATE["model"] = name
+    STATE["tools"] = supports_tools(name)
+    save_config()
+    print(f"now using {name}" + ("" if STATE["tools"] else
+          " (no tool calling: /s still works, automatic search and weather are off)"))
+
+
+def list_models():
+    for m in installed_models():
+        mark = "*" if m["name"] in (STATE["model"], STATE["model"] + ":latest") else " "
+        print(f" {mark} {m['name']:55} {m.get('size', 0) / 1e9:5.1f} GB")
+    print("switch with /model NAME (any Ollama or hf.co/... name; new ones get downloaded)")
+
+
+def show_loaded():
+    models = requests.get(f"{OLLAMA}/api/ps", timeout=10).json().get("models", [])
+    if not models:
+        print("nothing loaded right now (the model loads on your next message)")
+    for m in models:
+        size, vram = m.get("size", 0), m.get("size_vram", 0)
+        gpu = vram / size * 100 if size else 0
+        where = "100% GPU" if gpu >= 99.5 else f"{gpu:.0f}% GPU / {100 - gpu:.0f}% CPU (slower)"
+        print(f"{m['name']}: {size / 1e9:.1f} GB loaded, {where}, context {m.get('context_length', STATE['ctx'])}")
+
+
+# ---------- tools ----------
 
 def web_search(query):
     try:
@@ -95,14 +194,18 @@ def run_tool(call):
     return f"Unknown tool {name}"
 
 
+# ---------- chatting ----------
+
 def chat(messages):
     """Send the conversation to Ollama, stream the reply, return (text, tool_calls)."""
-    body = {"model": MODEL, "messages": messages, "tools": TOOLS, "stream": True,
-            "think": False, "options": {"num_ctx": 8192}}
+    body = {"model": STATE["model"], "messages": messages, "stream": True,
+            "think": False, "options": {"num_ctx": STATE["ctx"]}}
+    if STATE["tools"]:
+        body["tools"] = TOOLS
     text, calls = "", []
-    with requests.post(URL, json=body, stream=True, timeout=300) as r:
+    with requests.post(f"{OLLAMA}/api/chat", json=body, stream=True, timeout=600) as r:
         if r.status_code != 200:
-            sys.exit(f"Ollama error: {r.text}")
+            raise RuntimeError(r.text)
         for line in r.iter_lines():
             if not line:
                 continue
@@ -116,16 +219,26 @@ def chat(messages):
 
 
 def answer(messages, question, force_search=False):
-    messages.append({"role": "user", "content": question})
-    if force_search:  # run the search ourselves, as if the model had asked for it
+    if force_search and not STATE["tools"]:
+        # model can't use tools, so put the results straight into the question
         call = {"function": {"name": "web_search", "arguments": {"query": question}}}
-        messages.append({"role": "assistant", "content": "", "tool_calls": [call]})
-        messages.append({"role": "tool", "tool_name": "web_search", "content": run_tool(call)})
-    for _ in range(MAX_SEARCHES + 1):
+        messages.append({"role": "user", "content":
+                         f"Web search results:\n{run_tool(call)}\n\nQuestion: {question}"})
+    else:
+        messages.append({"role": "user", "content": question})
+        if force_search:  # run the search ourselves, as if the model had asked for it
+            call = {"function": {"name": "web_search", "arguments": {"query": question}}}
+            messages.append({"role": "assistant", "content": "", "tool_calls": [call]})
+            messages.append({"role": "tool", "tool_name": "web_search", "content": run_tool(call)})
+
+    for _ in range(MAX_TOOL_ROUNDS + 1):
         try:
             text, calls = chat(messages)
         except KeyboardInterrupt:
             print("\n[stopped]")
+            return
+        except (RuntimeError, requests.RequestException) as e:
+            print(f"\n[error from Ollama: {e}]")
             return
         reply = {"role": "assistant", "content": text}
         if calls:
@@ -140,23 +253,35 @@ def answer(messages, question, force_search=False):
                              "content": run_tool(call)})
 
 
-def main():
-    system = (f"Today is {datetime.date.today():%B %d, %Y}. You have a web_search tool "
-              "and a get_weather tool for live weather. Use them for anything current, recent, or that you are not sure about; "
-              "otherwise answer directly from your own knowledge. When you use search "
-              "results, mention the source URLs. Reply in plain text only. Never use markdown: no asterisks, no pound-sign headings, "
-              "no bullet symbols, no tables, no backticks. Write in short normal paragraphs.")
-    messages = [{"role": "system", "content": system}]
+def system_prompt():
+    tools = ("You have a web_search tool and a get_weather tool for live weather. Use them for "
+             "anything current, recent, or that you are not sure about; otherwise answer directly "
+             "from your own knowledge. When you use search results, mention the source URLs. "
+             if STATE["tools"] else "")
+    return (f"Today is {datetime.date.today():%B %d, %Y}. {tools}Reply in plain text only. "
+            "Never use markdown: no asterisks, no pound-sign headings, no bullet symbols, "
+            "no tables, no backticks. Write in short normal paragraphs.")
 
+
+def main():
+    load_config()
     args = sys.argv[1:]
+    force = False
+    while args and args[0] in ("-s", "--search", "-m", "--model"):
+        if args[0] in ("-s", "--search"):
+            force, args = True, args[1:]
+        elif len(args) > 1:
+            STATE["model"], args = args[1], args[2:]  # this run only, not saved
+        else:
+            sys.exit("usage: ask -m MODEL ...")
+    STATE["tools"] = supports_tools(STATE["model"])
+    messages = [{"role": "system", "content": system_prompt()}]
+
     if args:
-        force = args[0] in ("-s", "--search")
-        if force:
-            args = args[1:]
         answer(messages, " ".join(args), force_search=force)
         return
 
-    print(f"chatting with {MODEL}, web search on. /s <question> forces a search, /clear to reset, /bye or Ctrl+D to quit.")
+    print(f"chatting with {STATE['model']} (context {STATE['ctx']}). /help for commands.")
     while True:
         try:
             q = input("\n>>> ").strip()
@@ -165,16 +290,37 @@ def main():
             break
         if not q:
             continue
-        if q == "/bye":
-            break
-        if q == "/clear":
-            messages = messages[:1]
-            print("conversation cleared.")
-            continue
-        if q.startswith("/s "):
-            answer(messages, q[3:].strip(), force_search=True)
-            continue
-        answer(messages, q)
+        cmd, _, rest = q.partition(" ")
+        rest = rest.strip()
+        try:
+            if cmd == "/bye":
+                break
+            elif cmd == "/help":
+                print(__doc__)
+            elif cmd == "/clear":
+                messages = [{"role": "system", "content": system_prompt()}]
+                print("conversation cleared.")
+            elif cmd == "/s" and rest:
+                answer(messages, rest, force_search=True)
+            elif cmd == "/model" and rest:
+                use_model(rest)
+                messages[0] = {"role": "system", "content": system_prompt()}
+            elif cmd == "/model":
+                list_models()
+            elif cmd == "/ctx" and rest.isdigit():
+                STATE["ctx"] = int(rest)
+                save_config()
+                print(f"context length set to {STATE['ctx']} (applies from your next message)")
+            elif cmd == "/ctx":
+                print(f"context length is {STATE['ctx']}. Set it with /ctx 16384")
+            elif cmd == "/ps":
+                show_loaded()
+            elif cmd.startswith("/"):
+                print("unknown command, try /help")
+            else:
+                answer(messages, q)
+        except requests.RequestException as e:
+            print(f"[can't reach Ollama: {e}]")
 
 
 if __name__ == "__main__":
