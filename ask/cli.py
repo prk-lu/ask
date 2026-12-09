@@ -12,11 +12,18 @@ from .session import UI, Session
 # tests) or when NO_COLOR is set, the common convention for "no colours please".
 STYLES = {"dim": "2", "bold": "1", "italic": "3", "red": "31", "green": "32",
           "yellow": "33", "blue": "34", "magenta": "35", "cyan": "36"}
-COLOR = sys.stdout.isatty() and not os.getenv("NO_COLOR")
+COLOR = None  # None means automatic; True or False forces it
+
+
+def color_on():
+    """Checked every time, so output that's redirected (to a file, a pipe or a test) stays plain."""
+    if COLOR is not None:
+        return COLOR
+    return sys.stdout.isatty() and not os.getenv("NO_COLOR")
 
 
 def paint(text, *styles):
-    if not COLOR or not styles:
+    if not styles or not color_on():
         return text
     codes = ";".join(STYLES[s] for s in styles)
     return f"\033[{codes}m{text}\033[0m"
@@ -24,7 +31,7 @@ def paint(text, *styles):
 
 def prompt_text():
     # \001 and \002 tell readline the colour codes take no space, so editing the line works
-    if not COLOR:
+    if not color_on():
         return ">>> "
     return "\001\033[1;36m\002>>>\001\033[0m\002 "
 OLLAMA_URL = os.getenv("OLLAMA_URL", "http://127.0.0.1:11434")
@@ -65,7 +72,7 @@ class TerminalUI(UI):
 
     def _end_line(self):
         if self.mode == "think":
-            print("\033[0m" if COLOR else "")
+            print("\033[0m" if color_on() else "")
         elif self.mode == "text":
             print()
         self.mode = None
@@ -73,13 +80,13 @@ class TerminalUI(UI):
     def on_thinking(self, text):
         if self.mode != "think":
             self._end_line()
-            print(("\033[2;3m" if COLOR else "") + "[thinking] ", end="")
+            print(("\033[2;3m" if color_on() else "") + "[thinking] ", end="")
             self.mode = "think"
         print(text, end="", flush=True)
 
     def on_token(self, text):
         if self.mode == "think":
-            print(("\033[0m" if COLOR else "") + "\n")
+            print(("\033[0m" if color_on() else "") + "\n")
         self.mode = "text"
         print(text, end="", flush=True)
 
