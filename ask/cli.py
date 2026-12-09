@@ -7,7 +7,26 @@ from . import __version__, context, storage
 from .backend import BackendError, Ollama
 from .session import UI, Session
 
-DIM, RESET = "\033[2m", "\033[0m"
+# ---------- colours ----------
+# Standard terminal colour codes. Turned off when output isn't a terminal (pipes, files,
+# tests) or when NO_COLOR is set, the common convention for "no colours please".
+STYLES = {"dim": "2", "bold": "1", "italic": "3", "red": "31", "green": "32",
+          "yellow": "33", "blue": "34", "magenta": "35", "cyan": "36"}
+COLOR = sys.stdout.isatty() and not os.getenv("NO_COLOR")
+
+
+def paint(text, *styles):
+    if not COLOR or not styles:
+        return text
+    codes = ";".join(STYLES[s] for s in styles)
+    return f"\033[{codes}m{text}\033[0m"
+
+
+def prompt_text():
+    # \001 and \002 tell readline the colour codes take no space, so editing the line works
+    if not COLOR:
+        return ">>> "
+    return "\001\033[1;36m\002>>>\001\033[0m\002 "
 OLLAMA_URL = os.getenv("OLLAMA_URL", "http://127.0.0.1:11434")
 
 USAGE = """\
@@ -34,7 +53,7 @@ def format_stats(stats):
     load = stats.get("load_duration", 0) / 1e9
     if load >= 1:
         parts.append(f"model load {load:.1f}s")
-    return f"{DIM}[{' · '.join(parts)}]{RESET}"
+    return paint(f"[{' · '.join(parts)}]", "dim")
 
 
 class TerminalUI(UI):
@@ -46,7 +65,7 @@ class TerminalUI(UI):
 
     def _end_line(self):
         if self.mode == "think":
-            print(RESET)
+            print("\033[0m" if COLOR else "")
         elif self.mode == "text":
             print()
         self.mode = None
@@ -54,19 +73,19 @@ class TerminalUI(UI):
     def on_thinking(self, text):
         if self.mode != "think":
             self._end_line()
-            print(f"{DIM}[thinking] ", end="")
+            print(("\033[2;3m" if COLOR else "") + "[thinking] ", end="")
             self.mode = "think"
         print(text, end="", flush=True)
 
     def on_token(self, text):
         if self.mode == "think":
-            print(f"{RESET}\n")
+            print(("\033[0m" if COLOR else "") + "\n")
         self.mode = "text"
         print(text, end="", flush=True)
 
     def on_tool(self, label, value):
         self._end_line()
-        print(f"[{label}: {value}]", flush=True)
+        print(paint(f"[{label}: {value}]", "yellow"), flush=True)
 
     def on_reply_end(self, stats):
         self._end_line()
@@ -75,11 +94,12 @@ class TerminalUI(UI):
 
     def on_notice(self, text):
         self._end_line()
-        print(f"{DIM}[{text}]{RESET}")
+        style = ("red",) if text.startswith("error") else ("dim",)
+        print(paint(f"[{text}]", *style))
 
     def on_stopped(self):
         self._end_line()
-        print("[stopped]")
+        print(paint("[stopped]", "yellow"))
 
 
 def copy_to_clipboard(text):
@@ -187,12 +207,12 @@ def cmd_search(app, arg):
 @command("/file", "PATH", "attach a text or PDF file to your next message", needs_arg=True)
 def cmd_file(app, arg):
     name, note = app.session.attach_file(arg)
-    print(f"attached {name} ({note}). Now ask your question.")
+    print(paint(f"attached {name} ({note}).", "green"), "Now ask your question.")
 
 
 @command("/img", "PATH", "attach an image to your next message", needs_arg=True)
 def cmd_img(app, arg):
-    print(f"attached {app.session.attach_image(arg)}. Now ask your question.")
+    print(paint(f"attached {app.session.attach_image(arg)}.", "green"), "Now ask your question.")
 
 
 def _toggle(app, key, arg, label):
@@ -202,7 +222,7 @@ def _toggle(app, key, arg, label):
     app.settings[key] = (not app.settings[key]) if arg == "" else arg == "on"
     app.overrides.pop(key, None)
     app.save_settings()
-    print(f"{label} {'on' if app.settings[key] else 'off'}")
+    print(f"{label} " + (paint("on", "green") if app.settings[key] else paint("off", "dim")))
 
 
 @command("/think", "on|off", "let the model reason before answering")
@@ -243,14 +263,14 @@ def cmd_system(app, arg):
 def cmd_remember(app, arg):
     n = storage.remember(arg)
     app.session.refresh_system()
-    print(f"remembered (memory {n})")
+    print(paint(f"remembered (memory {n})", "green"))
 
 
 @command("/memory", "", "list memories")
 def cmd_memory(app, arg):
     items = storage.memories()
     for n, m in enumerate(items, 1):
-        print(f"{n:3}. {m}")
+        print(paint(f"{n:3}.", "dim"), m)
     print("delete with /forget N or /forget all" if items else "no memories yet, add one with /remember")
 
 
@@ -274,7 +294,10 @@ def cmd_chats(app, arg):
         when = data.get("updated", "")[:16].replace("T", " ")
         count = sum(1 for m in data.get("messages", []) if m["role"] == "user")
         mark = "*" if cid == app.session.chat_id else " "
-        print(f"{mark}{n:3}. {when}  {count:3} msgs  {data.get('title', '')}")
+        if cid == app.session.chat_id:  # the chat you're in
+            print(paint(f"{mark}{n:3}. {when}  {count:3} msgs  {data.get('title', '')}", "bold", "cyan"))
+        else:
+            print(paint(f"{mark}{n:3}. {when}  {count:3} msgs ", "dim") + " " + data.get("title", ""))
     if len(chats) > 30:
         print(f"     ...and {len(chats) - 30} older")
     print("resume with /load N, delete with /delete N or /delete all")
@@ -283,9 +306,9 @@ def cmd_chats(app, arg):
 @command("/load", "N", "resume a saved chat", needs_arg=True)
 def cmd_load(app, arg):
     data = app.session.load(app.pick_chat(arg))
-    print(f"resumed: {data.get('title', '')}")
+    print(paint("resumed:", "green"), data.get("title", ""))
     if app.session.last_answer:
-        print(f"{DIM}last answer: {app.session.last_answer[:300]}{RESET}")
+        print(paint(f"last answer: {app.session.last_answer[:300]}", "dim"))
 
 
 @command("/delete", "N|all", "delete a saved chat, or all of them", needs_arg=True)
@@ -320,8 +343,9 @@ def cmd_model(app, arg):
     backend = app.session.backend
     if not arg:
         for m in backend.models():
-            mark = "*" if m["name"] in (app.settings["model"], app.settings["model"] + ":latest") else " "
-            print(f" {mark} {m['name']:55} {m.get('size', 0) / 1e9:5.1f} GB")
+            current = m["name"] in (app.settings["model"], app.settings["model"] + ":latest")
+            line = f" {'*' if current else ' '} {m['name']:55} {m.get('size', 0) / 1e9:5.1f} GB"
+            print(paint(line, "bold", "cyan") if current else line)
         print("switch with /model NAME (any Ollama or hf.co/... name; new ones get downloaded)")
         return
     if not backend.has_model(arg):
@@ -339,7 +363,7 @@ def cmd_model(app, arg):
     app.overrides.pop("model", None)
     app.save_settings()
     extras = [f for f in ("tools", "vision", "thinking") if app.session.can(f)]
-    print(f"now using {arg}" + (f" (can use: {', '.join(extras)})" if extras else ""))
+    print("now using " + paint(arg, "bold", "cyan") + (f" (can use: {', '.join(extras)})" if extras else ""))
     if not app.session.can("tools"):
         print("  no tool calling: /s still works, but automatic search, reading, weather and math are off")
 
@@ -406,11 +430,11 @@ def cmd_settings(app, arg):
 
 @command("/help", "", "show this")
 def cmd_help(app, arg):
-    print(USAGE + "\n\nChat commands")
+    print(USAGE + "\n\n" + paint("Chat commands", "bold"))
     for name, (func, usage, description, _) in COMMANDS.items():
         if name != "/clear":
-            print(f"  {(name + ' ' + usage).strip():20} {description}")
-    print(f"  {'/bye':20} quit")
+            print("  " + paint(f"{(name + ' ' + usage).strip():20}", "cyan") + f" {description}")
+    print("  " + paint(f"{'/bye':20}", "cyan") + " quit")
 
 
 def run_command(app, line):
@@ -420,16 +444,16 @@ def run_command(app, line):
         return False
     entry = COMMANDS.get(name)
     if not entry:
-        print("unknown command, try /help")
+        print(paint("unknown command, try /help", "red"))
     elif entry[3] and not arg:
-        print(f"usage: {name} {entry[1]}")
+        print(paint(f"usage: {name} {entry[1]}", "red"))
     else:
         try:
             entry[0](app, arg)
         except requests.RequestException as e:
-            print(f"[can't reach Ollama: {e}]")
+            print(paint(f"[can't reach Ollama: {e}]", "red"))
         except (BackendError, OSError, RuntimeError, ValueError, IndexError) as e:
-            print(f"[{e}]")
+            print(paint(f"[{e}]", "red"))
     return True
 
 
@@ -465,9 +489,9 @@ def main(argv=None):
     try:
         for path in args.file:
             name, note = session.attach_file(path)
-            print(f"{DIM}attached {name} ({note}){RESET}")
+            print(paint(f"attached {name} ({note})", "dim"))
         for path in args.image:
-            print(f"{DIM}attached {session.attach_image(path)}{RESET}")
+            print(paint(f"attached {session.attach_image(path)}", "dim"))
         if one_shot and not sys.stdin.isatty():  # e.g. cat log.txt | ask "what's wrong?"
             piped = sys.stdin.read()
             if piped.strip():
@@ -486,10 +510,11 @@ def main(argv=None):
         else:
             print("no saved chats yet, starting a new one")
 
-    print(f"chatting with {settings['model']} (context {settings['ctx']}). /help for commands.")
+    print(paint("chatting with ", "dim") + paint(settings["model"], "bold", "cyan")
+          + paint(f" (context {settings['ctx']}). /help for commands.", "dim"))
     while True:
         try:
-            line = input("\n>>> ").strip()
+            line = input("\n" + prompt_text()).strip()
         except (EOFError, KeyboardInterrupt):
             print()
             break

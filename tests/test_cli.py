@@ -113,6 +113,14 @@ class TestHelpers(unittest.TestCase):
             cli.copy_to_clipboard("hello")
         self.assertEqual(out.getvalue(), "\033]52;c;" + base64.b64encode(b"hello").decode() + "\a")
 
+    def test_colours_only_in_a_terminal(self):
+        with mock.patch.object(cli, "COLOR", False):
+            self.assertEqual(cli.paint("hi", "red"), "hi")
+            self.assertEqual(cli.prompt_text(), ">>> ")
+        with mock.patch.object(cli, "COLOR", True):
+            self.assertEqual(cli.paint("hi", "bold", "cyan"), "\033[1;36mhi\033[0m")
+            self.assertIn("\001", cli.prompt_text())  # readline needs these around colour codes
+
     def test_stats_format(self):
         self.assertEqual(cli.format_stats({}), "")
         line = cli.format_stats({"eval_count": 50, "eval_duration": 2e9, "load_duration": 3e9})
