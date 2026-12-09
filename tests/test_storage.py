@@ -46,6 +46,16 @@ class TestChats(AskTestCase):
         storage.delete_chat(first)
         self.assertEqual([cid for cid, _ in storage.list_chats()], [second])
 
+    def test_same_time_still_newest_first(self):
+        stamp = storage.datetime.datetime(2026, 1, 1)
+        with mock.patch("ask.storage.datetime.datetime") as fake_datetime:
+            fake_datetime.now.return_value = stamp
+            first = storage.new_chat_id()
+            storage.save_chat(first, "one", "fake", [])
+            second = storage.new_chat_id()
+            storage.save_chat(second, "two", "fake", [])
+        self.assertEqual([cid for cid, _ in storage.list_chats()], [second, first])
+
     def test_images_are_not_stored(self):
         cid = storage.new_chat_id()
         storage.save_chat(cid, "pic", "fake", [{"role": "user", "content": "what is this", "images": ["AAAA"]}])

@@ -22,9 +22,9 @@ class CliTestCase(AskTestCase):
 
 class TestChatMode(CliTestCase):
     def test_conversation_and_autosave(self):
-        FakeOllama.replies = [say("Hi Luke"), say("You said hello")]
+        FakeOllama.replies = [say("Hi there"), say("You said hello")]
         out = self.chat("hello", "what did I say?")
-        self.assertIn("Hi Luke", out)
+        self.assertIn("Hi there", out)
         self.assertEqual(len(FakeOllama.requests[1]["messages"]), 4)  # system + 3 earlier turns
         self.assertEqual(storage.list_chats()[0][1]["title"], "hello")
 

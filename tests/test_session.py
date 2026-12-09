@@ -13,11 +13,11 @@ def fake_search(results):
 
 class TestAgentLoop(AskTestCase):
     def test_plain_answer(self):
-        FakeOllama.replies = [say("Hello Luke")]
+        FakeOllama.replies = [say("Hello there")]
         s = self.make_session()
         s.ask("hi")
-        self.assertEqual("".join(self.ui.tokens), "Hello Luke")
-        self.assertEqual(s.last_answer, "Hello Luke")
+        self.assertEqual("".join(self.ui.tokens), "Hello there")
+        self.assertEqual(s.last_answer, "Hello there")
         self.assertEqual(len(self.ui.ends), 1)
 
     def test_model_uses_calculator(self):

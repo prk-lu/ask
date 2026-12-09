@@ -107,7 +107,7 @@ def new_chat_id():
 
 
 def save_chat(chat_id, title, model, messages):
-    now = datetime.datetime.now().isoformat(timespec="seconds")
+    now = datetime.datetime.now().isoformat(timespec="milliseconds")
     old = read_json(chat_path(chat_id), {})
     stored = []
     for m in messages:  # keep chat files small: note images instead of storing them
@@ -138,7 +138,8 @@ def list_chats():
     except OSError:
         return []
     chats = [(n[:-5], read_json(os.path.join(chats_dir(), n), {})) for n in names]
-    return sorted(chats, key=lambda c: c[1].get("updated", ""), reverse=True)
+    # newest first; the id breaks ties (ids made in the same second get -2, -3... so later sorts higher)
+    return sorted(chats, key=lambda c: (c[1].get("updated", ""), c[0]), reverse=True)
 
 
 def delete_chat(chat_id):

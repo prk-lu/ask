@@ -120,7 +120,7 @@ class TestWebFetch(AskTestCase):
         self.assertIn("no readable text", self.fetch("/empty"))
 
     def test_private_addresses_are_blocked(self):
-        for url in (self.base + "/article", "http://192.168.1.1/", "http://100.64.180.14:8096/",
+        for url in (self.base + "/article", "http://192.168.1.1/", "http://100.100.1.1:8096/",
                     "http://localhost:11434/api/tags", "http://169.254.169.254/latest/meta-data"):
             self.assertIn("private network", tools.web_fetch(url), url)
 
