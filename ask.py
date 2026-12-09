@@ -6,12 +6,14 @@
   ask -s "question"            always search the web first
   ask -m MODEL ...             use a specific model this time
 
+Press Esc (or Ctrl+C) while the model is writing to stop it.
+
 In chat:  /s question   force a web search      /model        list models
           /model NAME   switch (pulls if new)   /ctx N        set context length
           /ps           what's loaded, GPU %    /clear        reset conversation
           /help         show this               /bye          quit
 """
-import datetime, json, os, readline, sys
+import datetime, json, os, readline, select, signal, sys, termios, threading, tty
 import requests
 from ddgs import DDGS
 
@@ -194,10 +196,54 @@ def run_tool(call):
     return f"Unknown tool {name}"
 
 
+# ---------- Esc to cancel ----------
+
+class EscWatcher:
+    """While the model is writing, watch the keyboard and call on_esc() if Esc is pressed."""
+
+    def __init__(self, on_esc):
+        self.on_esc = on_esc
+        self.pressed = False
+        self._stop = threading.Event()
+        self.active = sys.stdin.isatty()
+
+    def __enter__(self):
+        if self.active:
+            self.fd = sys.stdin.fileno()
+            self.old = termios.tcgetattr(self.fd)
+            tty.setcbreak(self.fd)  # read keys instantly, without waiting for Enter
+            self.thread = threading.Thread(target=self._watch, daemon=True)
+            self.thread.start()
+        return self
+
+    def _watch(self):
+        while not self._stop.is_set():
+            if not select.select([self.fd], [], [], 0.1)[0]:
+                continue
+            if os.read(self.fd, 1) != b"\x1b":
+                continue
+            # arrow keys also start with Esc, followed by more bytes; ignore those
+            if select.select([self.fd], [], [], 0.05)[0]:
+                os.read(self.fd, 16)
+                continue
+            self.pressed = True
+            self.on_esc()
+            return
+
+    def __exit__(self, *exc):
+        if self.active:
+            self._stop.set()
+            self.thread.join()
+            termios.tcflush(self.fd, termios.TCIFLUSH)  # drop leftover keypresses
+            termios.tcsetattr(self.fd, termios.TCSADRAIN, self.old)
+        return False
+
+
 # ---------- chatting ----------
 
 def chat(messages):
-    """Send the conversation to Ollama, stream the reply, return (text, tool_calls)."""
+    """Send the conversation to Ollama and stream the reply.
+    Returns (text, tool_calls, cancelled)."""
     body = {"model": STATE["model"], "messages": messages, "stream": True,
             "think": False, "options": {"num_ctx": STATE["ctx"]}}
     if STATE["tools"]:
@@ -206,16 +252,25 @@ def chat(messages):
     with requests.post(f"{OLLAMA}/api/chat", json=body, stream=True, timeout=600) as r:
         if r.status_code != 200:
             raise RuntimeError(r.text)
-        for line in r.iter_lines():
-            if not line:
-                continue
-            msg = json.loads(line).get("message", {})
-            piece = msg.get("content", "")
-            if piece:
-                print(piece, end="", flush=True)
-                text += piece
-            calls += msg.get("tool_calls") or []
-    return text, calls
+        # Esc sends ourselves a Ctrl+C, which interrupts even a model that's still loading.
+        # Leaving this block closes the connection, which tells Ollama to stop generating.
+        with EscWatcher(on_esc=lambda: os.kill(os.getpid(), signal.SIGINT)) as esc:
+            try:
+                for line in r.iter_lines():
+                    if esc.pressed:
+                        break
+                    if not line:
+                        continue
+                    msg = json.loads(line).get("message", {})
+                    piece = msg.get("content", "")
+                    if piece:
+                        print(piece, end="", flush=True)
+                        text += piece
+                    calls += msg.get("tool_calls") or []
+            except KeyboardInterrupt:
+                if not esc.pressed:
+                    raise
+    return text, calls, esc.pressed
 
 
 def answer(messages, question, force_search=False):
@@ -233,12 +288,17 @@ def answer(messages, question, force_search=False):
 
     for _ in range(MAX_TOOL_ROUNDS + 1):
         try:
-            text, calls = chat(messages)
+            text, calls, cancelled = chat(messages)
         except KeyboardInterrupt:
             print("\n[stopped]")
             return
         except (RuntimeError, requests.RequestException) as e:
             print(f"\n[error from Ollama: {e}]")
+            return
+        if cancelled:
+            if text:  # keep what it wrote so far, so follow-ups still make sense
+                messages.append({"role": "assistant", "content": text})
+            print("\n[stopped]")
             return
         reply = {"role": "assistant", "content": text}
         if calls:
