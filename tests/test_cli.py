@@ -1,0 +1,124 @@
+import base64, io, json, unittest
+from unittest import mock
+
+from helpers import AskTestCase, FakeOllama, say
+from ask import cli, storage
+
+
+class CliTestCase(AskTestCase):
+    def setUp(self):
+        super().setUp()
+        patcher = mock.patch.object(cli, "OLLAMA_URL", self.ollama_url)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        settings = storage.load_settings()
+        settings.update(model="fake", stats=False)
+        storage.save_settings(settings)
+
+    def chat(self, *lines, args=()):
+        with mock.patch("builtins.input", side_effect=list(lines) + ["/bye"]):
+            return self.quiet(cli.main, list(args))[1]
+
+
+class TestChatMode(CliTestCase):
+    def test_conversation_and_autosave(self):
+        FakeOllama.replies = [say("Hi Luke"), say("You said hello")]
+        out = self.chat("hello", "what did I say?")
+        self.assertIn("Hi Luke", out)
+        self.assertEqual(len(FakeOllama.requests[1]["messages"]), 4)  # system + 3 earlier turns
+        self.assertEqual(storage.list_chats()[0][1]["title"], "hello")
+
+    def test_continue_last_chat(self):
+        FakeOllama.replies = [say("first answer")]
+        self.chat("remember this")
+        out = self.chat("and now?", args=["-c"])
+        self.assertIn("resumed: remember this", out)
+        self.assertIn("first answer", json.dumps(FakeOllama.requests[-1]["messages"]))
+
+    def test_list_load_delete_chats(self):
+        self.chat("one")
+        self.chat("two")
+        out = self.chat("/chats", "/load 2")
+        self.assertIn("resumed: one", out)
+        with mock.patch("ask.cli.confirm", return_value=True):
+            self.chat("/chats", "/delete 1")
+            self.assertEqual(len(storage.list_chats()), 1)
+            self.chat("/delete all")
+        self.assertEqual(storage.list_chats(), [])
+
+    def test_help_lists_every_command(self):
+        out = self.chat("/help")
+        for name in ("/think", "/context", "/compact", "/remember", "/vision"):
+            self.assertIn(name, out)
+
+    def test_unknown_and_incomplete_commands(self):
+        out = self.chat("/nope", "/file")
+        self.assertIn("unknown command", out)
+        self.assertIn("usage: /file PATH", out)
+
+
+class TestSettingsCommands(CliTestCase):
+    def test_settings_persist(self):
+        self.chat("/system be brief", "/ctx 16384", "/stats on", "/remember I sail")
+        s = storage.load_settings()
+        self.assertEqual((s["system"], s["ctx"], s["stats"]), ("be brief", 16384, True))
+        self.assertEqual(storage.memories(), ["I sail"])
+
+    def test_one_run_model_is_not_saved(self):
+        self.chat("/ctx 4096", args=["-m", "other"])
+        s = storage.load_settings()
+        self.assertEqual((s["model"], s["ctx"]), ("fake", 4096))
+
+    def test_think_refused_without_support(self):
+        out = self.chat("/think on")
+        self.assertIn("doesn't support thinking", out)
+        self.assertFalse(storage.load_settings()["think"])
+
+    def test_forget_all_asks_first(self):
+        storage.remember("keep me")
+        with mock.patch("ask.cli.confirm", return_value=False):
+            self.chat("/forget all")
+        self.assertEqual(storage.memories(), ["keep me"])
+
+    def test_context_report(self):
+        out = self.chat("/context", "/compact")
+        self.assertIn("of 8,192 tokens used", out)
+        self.assertIn("nothing to compact yet", out)
+
+
+class TestOneShot(CliTestCase):
+    def test_question_with_file(self):
+        FakeOllama.replies = [say("Your disk is full.")]
+        path = self.write("log.txt", "ERROR: disk full")
+        with mock.patch("sys.stdin", io.StringIO("")):
+            out = self.quiet(cli.main, ["-f", path, "what's wrong?"])[1]
+        self.assertIn("Your disk is full.", out)
+        self.assertIn("ERROR: disk full", FakeOllama.requests[0]["messages"][-1]["content"])
+        self.assertEqual(storage.list_chats(), [])  # one-shot questions aren't saved
+
+    def test_piped_input(self):
+        with mock.patch("sys.stdin", io.StringIO("line 1\nline 2")):
+            self.quiet(cli.main, ["summarize"])
+        self.assertIn("line 2", FakeOllama.requests[0]["messages"][-1]["content"])
+
+    def test_missing_file(self):
+        with self.assertRaises(SystemExit):
+            self.quiet(cli.main, ["-f", "/no/such/file", "hi"])
+
+
+class TestHelpers(unittest.TestCase):
+    def test_copy_uses_osc52(self):
+        out = io.StringIO()
+        with mock.patch("sys.stdout", out):
+            cli.copy_to_clipboard("hello")
+        self.assertEqual(out.getvalue(), "\033]52;c;" + base64.b64encode(b"hello").decode() + "\a")
+
+    def test_stats_format(self):
+        self.assertEqual(cli.format_stats({}), "")
+        line = cli.format_stats({"eval_count": 50, "eval_duration": 2e9, "load_duration": 3e9})
+        self.assertIn("25.0 tok/s", line)
+        self.assertIn("model load 3.0s", line)
+
+
+if __name__ == "__main__":
+    unittest.main()

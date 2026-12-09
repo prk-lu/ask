@@ -1,0 +1,506 @@
+"""The terminal front end: argument parsing, the chat prompt, slash commands and display."""
+import argparse, base64, os, readline, select, signal, sys, termios, threading, tty  # noqa: F401 (readline enables line editing)
+
+import requests
+
+from . import __version__, context, storage
+from .backend import BackendError, Ollama
+from .session import UI, Session
+
+DIM, RESET = "\033[2m", "\033[0m"
+OLLAMA_URL = os.getenv("OLLAMA_URL", "http://127.0.0.1:11434")
+
+USAGE = """\
+  ask                        start a chat
+  ask "question"             ask one question and exit
+  ask -s "question"          always search the web first
+  ask -f notes.pdf "..."     attach a file (repeat -f for more)
+  ask -i photo.png "..."     attach an image
+  ask -m MODEL ...           use a specific model this time
+  ask -c                     continue your last chat
+  cmd | ask "question"       ask about piped text
+
+Press Esc (or Ctrl+C) while the model is writing to stop it."""
+
+
+# ---------- display ----------
+
+def format_stats(stats):
+    """One-line speed summary from Ollama's final message."""
+    tokens, ns = stats.get("eval_count"), stats.get("eval_duration")
+    if not tokens or not ns:
+        return ""
+    parts = [f"{tokens} tokens", f"{tokens / (ns / 1e9):.1f} tok/s"]
+    load = stats.get("load_duration", 0) / 1e9
+    if load >= 1:
+        parts.append(f"model load {load:.1f}s")
+    return f"{DIM}[{' · '.join(parts)}]{RESET}"
+
+
+class TerminalUI(UI):
+    """Shows the session's events in the terminal."""
+
+    def __init__(self, settings):
+        self.settings = settings
+        self.mode = None  # what's currently being printed: None, "think" or "text"
+
+    def _end_line(self):
+        if self.mode == "think":
+            print(RESET)
+        elif self.mode == "text":
+            print()
+        self.mode = None
+
+    def on_thinking(self, text):
+        if self.mode != "think":
+            self._end_line()
+            print(f"{DIM}[thinking] ", end="")
+            self.mode = "think"
+        print(text, end="", flush=True)
+
+    def on_token(self, text):
+        if self.mode == "think":
+            print(f"{RESET}\n")
+        self.mode = "text"
+        print(text, end="", flush=True)
+
+    def on_tool(self, label, value):
+        self._end_line()
+        print(f"[{label}: {value}]", flush=True)
+
+    def on_reply_end(self, stats):
+        self._end_line()
+        if self.settings["stats"] and format_stats(stats):
+            print(format_stats(stats))
+
+    def on_notice(self, text):
+        self._end_line()
+        print(f"{DIM}[{text}]{RESET}")
+
+    def on_stopped(self):
+        self._end_line()
+        print("[stopped]")
+
+
+def copy_to_clipboard(text):
+    """OSC 52: asks your terminal to put text on its clipboard. Works over SSH in most
+    modern terminals (Windows Terminal, iTerm2 with clipboard access allowed, kitty...)."""
+    sys.stdout.write("\033]52;c;" + base64.b64encode(text.encode()).decode() + "\a")
+    sys.stdout.flush()
+
+
+# ---------- Esc to cancel ----------
+
+class EscWatcher:
+    """While the model is writing, watch the keyboard and call on_esc() if Esc is pressed."""
+
+    def __init__(self, on_esc):
+        self.on_esc = on_esc
+        self._stop = threading.Event()
+        self.active = sys.stdin.isatty()
+
+    def __enter__(self):
+        if self.active:
+            self.fd = sys.stdin.fileno()
+            self.old = termios.tcgetattr(self.fd)
+            tty.setcbreak(self.fd)  # read keys instantly, without waiting for Enter
+            self.thread = threading.Thread(target=self._watch, daemon=True)
+            self.thread.start()
+        return self
+
+    def _watch(self):
+        while not self._stop.is_set():
+            if not select.select([self.fd], [], [], 0.1)[0]:
+                continue
+            if os.read(self.fd, 1) != b"\x1b":
+                continue
+            # arrow keys also start with Esc, followed by more bytes; ignore those
+            if select.select([self.fd], [], [], 0.05)[0]:
+                os.read(self.fd, 16)
+                continue
+            self.on_esc()
+            return
+
+    def __exit__(self, *exc):
+        if self.active:
+            self._stop.set()
+            self.thread.join()
+            termios.tcflush(self.fd, termios.TCIFLUSH)  # drop leftover keypresses
+            termios.tcsetattr(self.fd, termios.TCSADRAIN, self.old)
+        return False
+
+
+def ask_with_cancel(session, question, force_search=False):
+    """Esc sends us a Ctrl+C, which the session treats as 'stop answering'."""
+    try:
+        with EscWatcher(on_esc=lambda: os.kill(os.getpid(), signal.SIGINT)):
+            session.ask(question, force_search=force_search)
+    except KeyboardInterrupt:  # Esc pressed just as the answer finished
+        pass
+
+
+# ---------- the app and its commands ----------
+
+class App:
+    def __init__(self, session, overrides=None):
+        self.session = session
+        self.listing = []                 # chat ids, in the order /chats showed them
+        self.overrides = overrides or {}  # settings changed for this run only (-m, --think)
+
+    @property
+    def settings(self):
+        return self.session.settings
+
+    def save_settings(self):
+        data = dict(self.settings)
+        data.update(self.overrides)  # don't save one-run choices as permanent
+        storage.save_settings(data)
+
+    def pick_chat(self, number):
+        if not self.listing:
+            self.listing = [cid for cid, _ in storage.list_chats()]
+        i = int(number) - 1
+        if not 0 <= i < len(self.listing):
+            raise IndexError(f"there's no chat number {number}, see /chats")
+        return self.listing[i]
+
+
+COMMANDS = {}
+
+
+def command(name, usage, description, needs_arg=False):
+    def register(func):
+        COMMANDS[name] = (func, usage, description, needs_arg)
+        return func
+    return register
+
+
+def confirm(question):
+    return input(f"{question} [y/N] ").strip().lower() == "y"
+
+
+@command("/s", "QUESTION", "force a web search", needs_arg=True)
+def cmd_search(app, arg):
+    ask_with_cancel(app.session, arg, force_search=True)
+
+
+@command("/file", "PATH", "attach a text or PDF file to your next message", needs_arg=True)
+def cmd_file(app, arg):
+    name, note = app.session.attach_file(arg)
+    print(f"attached {name} ({note}). Now ask your question.")
+
+
+@command("/img", "PATH", "attach an image to your next message", needs_arg=True)
+def cmd_img(app, arg):
+    print(f"attached {app.session.attach_image(arg)}. Now ask your question.")
+
+
+def _toggle(app, key, arg, label):
+    if arg not in ("on", "off", ""):
+        print(f"use on or off")
+        return
+    app.settings[key] = (not app.settings[key]) if arg == "" else arg == "on"
+    app.overrides.pop(key, None)
+    app.save_settings()
+    print(f"{label} {'on' if app.settings[key] else 'off'}")
+
+
+@command("/think", "on|off", "let the model reason before answering")
+def cmd_think(app, arg):
+    if not app.session.can("thinking"):
+        print(f"{app.settings['model']} doesn't support thinking. Models like Qwen3.8 do.")
+    else:
+        _toggle(app, "think", arg, "thinking")
+
+
+@command("/stats", "on|off", "show speed after each reply")
+def cmd_stats(app, arg):
+    _toggle(app, "stats", arg, "speed stats")
+
+
+@command("/copy", "", "copy the last answer to your clipboard")
+def cmd_copy(app, arg):
+    if not app.session.last_answer:
+        print("nothing to copy yet")
+        return
+    copy_to_clipboard(app.session.last_answer)
+    print("copied (if nothing pastes, your terminal may block clipboard access)")
+
+
+@command("/system", "TEXT|reset", "set or remove custom instructions for every chat")
+def cmd_system(app, arg):
+    if not arg:
+        print(f"custom instructions: {app.settings['system'] or '(none)'}")
+        return
+    app.settings["system"] = "" if arg == "reset" else arg
+    app.save_settings()
+    app.session.refresh_system()
+    print("custom instructions removed" if arg == "reset" else
+          "custom instructions saved, they apply to every chat until /system reset")
+
+
+@command("/remember", "TEXT", "save a memory that applies to every chat", needs_arg=True)
+def cmd_remember(app, arg):
+    n = storage.remember(arg)
+    app.session.refresh_system()
+    print(f"remembered (memory {n})")
+
+
+@command("/memory", "", "list memories")
+def cmd_memory(app, arg):
+    items = storage.memories()
+    for n, m in enumerate(items, 1):
+        print(f"{n:3}. {m}")
+    print("delete with /forget N or /forget all" if items else "no memories yet, add one with /remember")
+
+
+@command("/forget", "N|all", "delete a memory, or all of them", needs_arg=True)
+def cmd_forget(app, arg):
+    if arg == "all" and not confirm("delete every memory?"):
+        return
+    removed = storage.forget(arg)
+    app.session.refresh_system()
+    print(f"forgot {len(removed)} memor{'y' if len(removed) == 1 else 'ies'}")
+
+
+@command("/chats", "", "list saved chats")
+def cmd_chats(app, arg):
+    chats = storage.list_chats()
+    app.listing = [cid for cid, _ in chats]
+    if not chats:
+        print("no saved chats yet (chats save automatically after the first answer)")
+        return
+    for n, (cid, data) in enumerate(chats[:30], 1):
+        when = data.get("updated", "")[:16].replace("T", " ")
+        count = sum(1 for m in data.get("messages", []) if m["role"] == "user")
+        mark = "*" if cid == app.session.chat_id else " "
+        print(f"{mark}{n:3}. {when}  {count:3} msgs  {data.get('title', '')}")
+    if len(chats) > 30:
+        print(f"     ...and {len(chats) - 30} older")
+    print("resume with /load N, delete with /delete N or /delete all")
+
+
+@command("/load", "N", "resume a saved chat", needs_arg=True)
+def cmd_load(app, arg):
+    data = app.session.load(app.pick_chat(arg))
+    print(f"resumed: {data.get('title', '')}")
+    if app.session.last_answer:
+        print(f"{DIM}last answer: {app.session.last_answer[:300]}{RESET}")
+
+
+@command("/delete", "N|all", "delete a saved chat, or all of them", needs_arg=True)
+def cmd_delete(app, arg):
+    if arg == "all":
+        chats = storage.list_chats()
+        if chats and confirm(f"delete all {len(chats)} saved chats?"):
+            for cid, _ in chats:
+                storage.delete_chat(cid)
+            app.listing, app.session.chat_id = [], None
+            print(f"deleted {len(chats)} chats")
+        return
+    cid = app.pick_chat(arg)
+    storage.delete_chat(cid)
+    app.listing.remove(cid)
+    if cid == app.session.chat_id:
+        app.session.chat_id = None  # keep talking; it will save as a new chat
+    print("deleted. The numbers have shifted, so check /chats before deleting more.")
+
+
+@command("/new", "", "start a fresh chat")
+def cmd_new(app, arg):
+    app.session.new()
+    print("started a new chat")
+
+
+COMMANDS["/clear"] = COMMANDS["/new"]
+
+
+@command("/model", "[NAME]", "list models, or switch (downloads if needed)")
+def cmd_model(app, arg):
+    backend = app.session.backend
+    if not arg:
+        for m in backend.models():
+            mark = "*" if m["name"] in (app.settings["model"], app.settings["model"] + ":latest") else " "
+            print(f" {mark} {m['name']:55} {m.get('size', 0) / 1e9:5.1f} GB")
+        print("switch with /model NAME (any Ollama or hf.co/... name; new ones get downloaded)")
+        return
+    if not backend.has_model(arg):
+        if not confirm(f"{arg} isn't downloaded. Download it now?"):
+            return
+        print(f"downloading {arg} ...")
+        for p in backend.pull(arg):
+            done, total, status = p.get("completed"), p.get("total"), p.get("status", "")
+            if done and total:
+                print(f"\r{status[:30]:30} {done / total:6.1%} of {total / 1e9:.1f} GB", end="", flush=True)
+            else:
+                print(f"\r{status[:60]:60}", end="", flush=True)
+        print()
+    app.session.set_model(arg)
+    app.overrides.pop("model", None)
+    app.save_settings()
+    extras = [f for f in ("tools", "vision", "thinking") if app.session.can(f)]
+    print(f"now using {arg}" + (f" (can use: {', '.join(extras)})" if extras else ""))
+    if not app.session.can("tools"):
+        print("  no tool calling: /s still works, but automatic search, reading, weather and math are off")
+
+
+@command("/vision", "[NAME]", "model to use for images when the main one can't read them")
+def cmd_vision(app, arg):
+    if arg:
+        app.settings["vision_model"] = arg
+        app.save_settings()
+    print(f"image model: {app.settings['vision_model'] or '(picked automatically)'}")
+
+
+@command("/ctx", "N", "set the context length in tokens")
+def cmd_ctx(app, arg):
+    if not arg.isdigit():
+        print(f"context length is {app.settings['ctx']}. Set it with /ctx 16384")
+        return
+    app.settings["ctx"] = int(arg)
+    app.save_settings()
+    print(f"context length set to {arg} (applies from your next message)")
+
+
+@command("/context", "", "how full the context window is")
+def cmd_context(app, arg):
+    used, ctx = app.session.context_tokens(), app.settings["ctx"]
+    print(f"~{used:,} of {ctx:,} tokens used ({used / ctx:.0%}). Older messages get summarized "
+          f"automatically past ~{context.budget(ctx):,}.")
+
+
+@command("/compact", "", "summarize older messages now to free up context")
+def cmd_compact(app, arg):
+    before = app.session.context_tokens()
+    if app.session.compact():
+        print(f"~{before:,} → ~{app.session.context_tokens():,} tokens")
+    else:
+        print("nothing to compact yet (the last few exchanges are always kept)")
+
+
+@command("/ps", "", "loaded model and GPU usage")
+def cmd_ps(app, arg):
+    models = app.session.backend.loaded()
+    if not models:
+        print("nothing loaded right now (the model loads on your next message)")
+    for m in models:
+        size, vram = m.get("size", 0), m.get("size_vram", 0)
+        gpu = vram / size * 100 if size else 0
+        where = "100% GPU" if gpu >= 99.5 else f"{gpu:.0f}% GPU / {100 - gpu:.0f}% CPU (slower)"
+        print(f"{m['name']}: {size / 1e9:.1f} GB loaded, {where}, "
+              f"context {m.get('context_length', app.settings['ctx'])}")
+
+
+@command("/settings", "", "show all settings and where things are stored")
+def cmd_settings(app, arg):
+    s = app.settings
+    print(f"model     {s['model']}  (can use: {', '.join(app.session.caps) or 'unknown'})")
+    print(f"images    {s['vision_model'] or '(picked automatically)'}")
+    print(f"context   {s['ctx']}")
+    print(f"thinking  {'on' if s['think'] else 'off'}")
+    print(f"stats     {'on' if s['stats'] else 'off'}")
+    print(f"system    {s['system'] or '(none)'}")
+    print(f"memories  {len(storage.memories())}")
+    print(f"files     {storage.config_file()}\n          {storage.data_dir()}")
+
+
+@command("/help", "", "show this")
+def cmd_help(app, arg):
+    print(USAGE + "\n\nChat commands")
+    for name, (func, usage, description, _) in COMMANDS.items():
+        if name != "/clear":
+            print(f"  {(name + ' ' + usage).strip():20} {description}")
+    print(f"  {'/bye':20} quit")
+
+
+def run_command(app, line):
+    name, _, arg = line.partition(" ")
+    arg = arg.strip()
+    if name in ("/bye", "/exit", "/quit"):
+        return False
+    entry = COMMANDS.get(name)
+    if not entry:
+        print("unknown command, try /help")
+    elif entry[3] and not arg:
+        print(f"usage: {name} {entry[1]}")
+    else:
+        try:
+            entry[0](app, arg)
+        except requests.RequestException as e:
+            print(f"[can't reach Ollama: {e}]")
+        except (BackendError, OSError, RuntimeError, ValueError, IndexError) as e:
+            print(f"[{e}]")
+    return True
+
+
+# ---------- main ----------
+
+def parse_args(argv):
+    p = argparse.ArgumentParser(prog="ask", description="Terminal agent harness for local LLMs.",
+                                epilog=USAGE, formatter_class=argparse.RawDescriptionHelpFormatter)
+    p.add_argument("question", nargs="*")
+    p.add_argument("-s", "--search", action="store_true", help="always search the web first")
+    p.add_argument("-m", "--model", help="use this model for this run only")
+    p.add_argument("-f", "--file", action="append", default=[], help="attach a text or PDF file")
+    p.add_argument("-i", "--image", action="append", default=[], help="attach an image")
+    p.add_argument("-c", "--continue", dest="resume", action="store_true", help="continue your last chat")
+    p.add_argument("--think", action="store_true", help="let the model reason first (this run)")
+    p.add_argument("--version", action="version", version=f"ask {__version__}")
+    return p.parse_args(argv)
+
+
+def main(argv=None):
+    args = parse_args(sys.argv[1:] if argv is None else argv)
+    settings = storage.load_settings()
+    overrides = {}
+    if args.model:
+        overrides["model"], settings["model"] = settings["model"], args.model
+    if args.think:
+        overrides["think"], settings["think"] = settings["think"], True
+
+    one_shot = bool(args.question)
+    session = Session(Ollama(OLLAMA_URL), settings, TerminalUI(settings), autosave=not one_shot)
+    app = App(session, overrides)
+
+    try:
+        for path in args.file:
+            name, note = session.attach_file(path)
+            print(f"{DIM}attached {name} ({note}){RESET}")
+        for path in args.image:
+            print(f"{DIM}attached {session.attach_image(path)}{RESET}")
+        if one_shot and not sys.stdin.isatty():  # e.g. cat log.txt | ask "what's wrong?"
+            piped = sys.stdin.read()
+            if piped.strip():
+                session.attach_text("piped input", piped)
+    except (OSError, RuntimeError) as e:
+        sys.exit(f"ask: {e}")
+
+    if one_shot:
+        ask_with_cancel(session, " ".join(args.question), force_search=args.search)
+        return
+
+    if args.resume:
+        chats = storage.list_chats()
+        if chats:
+            print(f"resumed: {session.load(chats[0][0]).get('title', '')}")
+        else:
+            print("no saved chats yet, starting a new one")
+
+    print(f"chatting with {settings['model']} (context {settings['ctx']}). /help for commands.")
+    while True:
+        try:
+            line = input("\n>>> ").strip()
+        except (EOFError, KeyboardInterrupt):
+            print()
+            break
+        if not line:
+            continue
+        if line.startswith("/"):
+            if not run_command(app, line):
+                break
+        else:
+            ask_with_cancel(session, line)
+
+
+if __name__ == "__main__":
+    main()
