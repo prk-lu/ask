@@ -30,6 +30,7 @@ I wanted to run AI models on my own homelab and use them from the terminal. Loca
 | `/remember TEXT`, `/memory`, `/forget N\|all` | Manage memories |
 | `/system TEXT` / `/system reset` | Set or remove custom instructions |
 | `/chats`, `/load N`, `/delete N\|all`, `/new` | Manage saved chats |
+| `/clear` | Clear the screen (the chat carries on) |
 | `/model [NAME]`, `/vision [NAME]` | List or switch models |
 | `/ctx N`, `/ps`, `/stats`, `/copy`, `/settings` | Context length, GPU usage, speed, clipboard, settings |
 

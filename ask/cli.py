@@ -422,7 +422,12 @@ def cmd_new(app, arg):
     print("started a new chat")
 
 
-COMMANDS["/clear"] = COMMANDS["/new"]
+
+
+@command("/clear", "", "clear the screen, like Linux clear (the chat carries on; Ctrl+L works too)")
+def cmd_clear(app, arg):
+    if sys.stdout.isatty():
+        print("\033[H\033[2J\033[3J", end="", flush=True)  # cursor home, wipe screen and scrollback
 
 
 @command("/model", "[NAME]", "list models, or switch (downloads if needed)")
@@ -521,8 +526,7 @@ def cmd_settings(app, arg):
 def cmd_help(app, arg):
     print(USAGE + "\n\n" + paint("Chat commands", "bold"))
     for name, (func, usage, description, _) in COMMANDS.items():
-        if name != "/clear":
-            print("  " + paint(f"{(name + ' ' + usage).strip():22}", "cyan") + f" {description}")
+        print("  " + paint(f"{(name + ' ' + usage).strip():22}", "cyan") + f" {description}")
     print("  " + paint(f"{'/bye':22}", "cyan") + " quit")
 
 

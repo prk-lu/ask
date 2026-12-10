@@ -130,3 +130,10 @@ class TestHelpers(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestClearScreen(CliTestCase):
+    def test_clear_keeps_the_chat(self):
+        FakeOllama.replies = [say("first"), say("second")]
+        self.chat("hello", "/clear", "again")
+        self.assertEqual(len(FakeOllama.requests[1]["messages"]), 4)  # the chat carried on
