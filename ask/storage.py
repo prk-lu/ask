@@ -3,6 +3,7 @@
 settings  ~/.config/ask/config.json
 memories  ~/.local/share/ask/memory.json
 chats     ~/.local/share/ask/chats/<id>.json
+text read from your documents, so each file is only read once: ~/.cache/ask/docs/
 """
 import datetime, json, os
 
@@ -13,6 +14,8 @@ DEFAULT_SETTINGS = {
     "think": False,           # let reasoning models think before answering
     "stats": True,            # show speed after each reply
     "system": "",             # extra instructions added to every chat
+    "library": "",            # folder holding your folders of documents (see /library)
+    "folder": "",             # the one the model can search right now (see /use)
 }
 
 
@@ -23,6 +26,11 @@ def config_file():
 
 def data_dir():
     base = os.getenv("XDG_DATA_HOME") or os.path.expanduser("~/.local/share")
+    return os.path.join(base, "ask")
+
+
+def cache_dir():
+    base = os.getenv("XDG_CACHE_HOME") or os.path.expanduser("~/.cache")
     return os.path.join(base, "ask")
 
 

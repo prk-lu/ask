@@ -3,7 +3,7 @@ import argparse, base64, os, readline, select, signal, sys, termios, threading, 
 
 import requests
 
-from . import __version__, context, storage
+from . import __version__, context, docs, storage
 from .backend import BackendError, Ollama
 from .session import UI, Session
 
@@ -44,6 +44,7 @@ USAGE = """\
   ask -i photo.png "..."     attach an image
   ask -m MODEL ...           use a specific model this time
   ask -c                     continue your last chat
+  ask -u MECH260 "..."       let the model search a folder of your files
   cmd | ask "question"       ask about piped text
 
 Press Esc (or Ctrl+C) while the model is writing to stop it."""
@@ -211,7 +212,7 @@ def cmd_search(app, arg):
     ask_with_cancel(app.session, arg, force_search=True)
 
 
-@command("/file", "PATH", "attach a text or PDF file to your next message", needs_arg=True)
+@command("/file", "PATH", "attach a text, PDF, Word or slides file to your next message", needs_arg=True)
 def cmd_file(app, arg):
     name, note = app.session.attach_file(arg)
     print(paint(f"attached {name} ({note}).", "green"), "Now ask your question.")
@@ -230,6 +231,85 @@ def _toggle(app, key, arg, label):
     app.overrides.pop(key, None)
     app.save_settings()
     print(f"{label} " + (paint("on", "green") if app.settings[key] else paint("off", "dim")))
+
+
+def _list_folders(app):
+    library, current = app.settings["library"], app.settings["folder"]
+    folders = docs.subfolders(library)
+    if not folders:
+        print(paint("  (nothing in it yet: drag some folders in)", "dim"))
+    for i, name in enumerate(folders, 1):
+        count = len(docs.scan(os.path.join(library, name))[0])
+        mark = paint("  <- in use", "green") if name == current else ""
+        print(f"  {i:>2}. {name}  " + paint(f"{count} file{'s' * (count != 1)}", "dim") + mark)
+
+
+@command("/library", "[PATH]", "show or set the folder that holds your folders of documents")
+def cmd_library(app, arg):
+    if arg:
+        path = os.path.abspath(os.path.expanduser(arg))
+        if not os.path.isdir(path):
+            raise RuntimeError(f"{path} isn't a folder. Make it first, e.g. mkdir -p {path}")
+        app.settings["library"] = path
+        app.save_settings()
+    if not app.settings["library"]:
+        print("no library folder yet. Set one with /library ~/school, then drop folders into it")
+        return
+    print(f"library: {app.settings['library']}")
+    _list_folders(app)
+    print(paint("pick one with /use NAME or /use NUMBER (/use all for everything)", "dim"))
+
+
+def _show_progress(i, total, name):
+    line = f"reading {i}/{total}: {name}"
+    print("\r" + paint(f"{line[:70]:70}", "dim"), end="", flush=True)
+
+
+@command("/use", "[FOLDER|all|off]", "let the model search a folder of your files")
+def cmd_use(app, arg):
+    if not arg:
+        path = app.session.folder_path()
+        print(f"in use: {docs.display_name(app.settings) if path else '(none)'}")
+        if app.settings["library"]:
+            print(f"library: {app.settings['library']}")
+            _list_folders(app)
+        print(paint("pick one with /use NAME or /use NUMBER, or stop with /use off", "dim"))
+        return
+    try:
+        info = app.session.use_folder(arg, on_progress=_show_progress)
+    finally:
+        print("\r" + " " * 70 + "\r", end="")
+    app.overrides.pop("folder", None)
+    app.save_settings()
+    if not info:
+        print("the model won't search your files now")
+        return
+    print(paint(f"using {info['name']}: {info['files']} files, ~{info['tokens']:,} tokens of text", "green"))
+    if info["loaded"]:
+        print("it all fits, so it's attached to your next message. The model can also search it.")
+    elif app.session.can("tools"):
+        print("the model will search it when your questions need it.")
+    else:
+        print(f"{app.settings['model']} can't use tools, so matching passages are added to each question.")
+    for rel, why in list(info["problems"].items())[:10]:
+        print(paint(f"  couldn't read {rel}: {why}", "yellow"))
+    if info["other"]:
+        kinds = sorted({os.path.splitext(f)[1].lower() or "(no extension)" for f in info["other"]})
+        print(paint(f"  skipped {len(info['other'])} other files ({', '.join(kinds[:6])}). "
+                    "Save them as PDF or .docx to include them", "dim"))
+
+
+@command("/find", "WORDS", "search the folder in use yourself and show the best matches", needs_arg=True)
+def cmd_find(app, arg):
+    if not app.session.folder_path():
+        print("no folder in use. Pick one with /use")
+        return
+    results = app.session.search_docs(arg)
+    if not results:
+        print("no matches. Try other words")
+    for p in results:
+        snippet = " ".join(p.text.split())
+        print(paint(p.where, "cyan") + "\n  " + paint(snippet[:300] + ("..." if len(snippet) > 300 else ""), "dim"))
 
 
 @command("/think", "on|off", "let the model reason before answering")
@@ -431,8 +511,10 @@ def cmd_settings(app, arg):
     print(f"thinking  {'on' if s['think'] else 'off'}")
     print(f"stats     {'on' if s['stats'] else 'off'}")
     print(f"system    {s['system'] or '(none)'}")
+    print(f"library   {s['library'] or '(none)'}")
+    print(f"folder    {docs.display_name(s) if app.session.folder_path() else '(none)'}")
     print(f"memories  {len(storage.memories())}")
-    print(f"files     {storage.config_file()}\n          {storage.data_dir()}")
+    print(f"files     {storage.config_file()}\n          {storage.data_dir()}\n          {storage.cache_dir()}")
 
 
 @command("/help", "", "show this")
@@ -440,8 +522,8 @@ def cmd_help(app, arg):
     print(USAGE + "\n\n" + paint("Chat commands", "bold"))
     for name, (func, usage, description, _) in COMMANDS.items():
         if name != "/clear":
-            print("  " + paint(f"{(name + ' ' + usage).strip():20}", "cyan") + f" {description}")
-    print("  " + paint(f"{'/bye':20}", "cyan") + " quit")
+            print("  " + paint(f"{(name + ' ' + usage).strip():22}", "cyan") + f" {description}")
+    print("  " + paint(f"{'/bye':22}", "cyan") + " quit")
 
 
 def run_command(app, line):
@@ -472,9 +554,10 @@ def parse_args(argv):
     p.add_argument("question", nargs="*")
     p.add_argument("-s", "--search", action="store_true", help="always search the web first")
     p.add_argument("-m", "--model", help="use this model for this run only")
-    p.add_argument("-f", "--file", action="append", default=[], help="attach a text or PDF file")
+    p.add_argument("-f", "--file", action="append", default=[], help="attach a text, PDF, Word or slides file")
     p.add_argument("-i", "--image", action="append", default=[], help="attach an image")
     p.add_argument("-c", "--continue", dest="resume", action="store_true", help="continue your last chat")
+    p.add_argument("-u", "--use", metavar="FOLDER", help="let the model search this folder of your files (this run)")
     p.add_argument("--think", action="store_true", help="let the model reason first (this run)")
     p.add_argument("--version", action="version", version=f"ask {__version__}")
     return p.parse_args(argv)
@@ -494,6 +577,9 @@ def main(argv=None):
     app = App(session, overrides)
 
     try:
+        if args.use:
+            overrides["folder"] = settings["folder"]
+            session.use_folder(args.use)
         for path in args.file:
             name, note = session.attach_file(path)
             print(paint(f"attached {name} ({note})", "dim"))
@@ -517,6 +603,11 @@ def main(argv=None):
         else:
             print("no saved chats yet, starting a new one")
 
+    if settings["folder"] and not session.folder_path():
+        print(paint(f"the folder {settings['folder']} is missing, so the model can't search it. "
+                    "Pick another with /use", "yellow"))
+    elif session.folder_path():
+        print(paint("searching your folder ", "dim") + paint(docs.display_name(settings), "cyan"))
     print(paint("chatting with ", "dim") + paint(settings["model"], "bold", "cyan")
           + paint(f" (context {settings['ctx']}). /help for commands.", "dim"))
     while True:

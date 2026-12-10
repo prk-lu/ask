@@ -3,10 +3,10 @@
 Session never prints. It reports what happens to a UI object (on_token, on_tool, ...),
 so the same core can drive the terminal, a chat bot or a web page.
 """
-import datetime
+import datetime, os
 from contextlib import closing
 
-from . import context, storage, tools
+from . import context, docs, storage, tools
 from .attachments import fit_text, read_file, read_image
 from .backend import BackendError
 
@@ -33,6 +33,7 @@ class Session:
         self.ui = ui or UI()
         self.autosave = autosave
         self.caps = backend.caps(settings["model"])
+        self.library = docs.Library()
         self.new()
 
     # ---------- conversation state ----------
@@ -57,12 +58,32 @@ class Session:
                 "mention the source URLs.")
         parts.append("Reply in plain text only. Never use markdown: no asterisks, no pound-sign "
                      "headings, no bullet symbols, no tables, no backticks. Write in short normal paragraphs.")
+        folder = self._folder_prompt(caps)
+        if folder:
+            parts.append(folder)
         mem = storage.memories()
         if mem:
             parts.append("Things the user asked you to remember:\n" + "\n".join(f"- {m}" for m in mem))
         if self.settings["system"]:
             parts.append("Extra instructions from the user: " + self.settings["system"])
         return "\n\n".join(parts)
+
+    def _folder_prompt(self, caps):
+        path = self.folder_path()
+        if not path:
+            return None
+        files, _ = docs.scan(path)
+        listing = "\n".join(f"- {f}" for f in files[:40])
+        if len(files) > 40:
+            listing += f"\n- ...and {len(files) - 40} more"
+        if self.can("tools", caps):
+            how = ("Use search_docs to look things up in them whenever a question could be about "
+                   "their course material or these files.")
+        else:
+            how = "Passages from these files that match each question are added to the question."
+        return (f"The user picked their folder {docs.display_name(self.settings)}, which has these "
+                f"files:\n{listing or '(none yet)'}\n{how} Say which file and page your answer comes "
+                "from. If the files don't cover something, say so before answering from general knowledge.")
 
     def refresh_system(self):
         self.messages[0] = {"role": "system", "content": self.system_prompt()}
@@ -133,10 +154,54 @@ class Session:
                 return m["name"]
         return None
 
+    # ---------- document folder ----------
+
+    def folder_path(self):
+        path = docs.resolve(self.settings)
+        return path if path and os.path.isdir(path) else None
+
+    def use_folder(self, name, on_progress=None):
+        """Let the model search a folder of documents ('off' for none). If the whole folder
+        fits in the context, it's also attached to the next message. Returns a summary or None."""
+        self.settings["folder"] = docs.find_folder(self.settings, name)
+        self.pending = [p for p in self.pending if not p.get("from_folder")]
+        path = self.folder_path()
+        if not path:
+            self.refresh_system()
+            return None
+        self.library.refresh(path, on_progress)
+        total = self.library.total_chars()
+        loaded = 0 < total <= self._attach_limit()
+        if loaded:
+            for rel in sorted(self.library.files):
+                self.pending.append({"kind": "file", "name": rel, "from_folder": True,
+                                     "text": self.library.full_text(rel)})
+        self.refresh_system()
+        return {"name": docs.display_name(self.settings), "path": path,
+                "files": len(self.library.files), "tokens": total // context.CHARS_PER_TOKEN,
+                "loaded": loaded, "problems": dict(self.library.problems),
+                "other": list(self.library.other)}
+
+    def search_docs(self, query, k=5):
+        """Best matching passages from the folder in use."""
+        path = self.folder_path()
+        if not path:
+            return []
+        self.library.refresh(path)
+        return self.library.search(query, k)
+
+    def _docs_tool(self, query):
+        return docs.format_results(self.search_docs(query), docs.display_name(self.settings), query)
+
     # ---------- context ----------
 
     def tool_schemas(self, caps=None):
-        return tools.schemas() if self.can("tools", caps) else None
+        if not self.can("tools", caps):
+            return None
+        schemas = tools.schemas()
+        if self.folder_path():
+            schemas.append(docs.SEARCH_TOOL.schema())
+        return schemas
 
     def context_tokens(self):
         return context.estimate(self.messages, self.tool_schemas())
@@ -191,6 +256,7 @@ class Session:
     def ask(self, question, force_search=False):
         if not self.title:
             self.title = " ".join(question.split())[:60]
+        whole_folder = any(p.get("from_folder") for p in self.pending)
         msg = self._user_message(question)
         model, caps = self.settings["model"], self.caps
 
@@ -205,6 +271,12 @@ class Session:
                 msg["content"] = "[an image was attached but no installed model can read images] " + msg["content"]
                 self.ui.on_notice("no installed model can read images, so the image was left out. "
                                   "Try: /model gemma4:12b")
+
+        if self.folder_path() and not whole_folder and not self.can("tools", caps):
+            # the model can't search the folder itself, so add the best matches to the question
+            self.ui.on_tool(docs.SEARCH_TOOL.label, question)
+            msg["content"] = f"Passages from the user's files that may help:\n{self._docs_tool(question)}\n\n" \
+                             + msg["content"]
 
         if force_search and not self.can("tools", caps):
             # the model can't use tools, so put the results straight into the question
@@ -280,13 +352,17 @@ class Session:
     def _run_tool(self, call):
         fn = call.get("function", {})
         name, args = fn.get("name"), fn.get("arguments") or {}
-        found = tools.REGISTRY.get(name)
+        if name == docs.SEARCH_TOOL.name and self.folder_path():
+            found, func = docs.SEARCH_TOOL, self._docs_tool
+        else:
+            found = tools.REGISTRY.get(name)
+            func = found.func if found else None
         if not found:
             result = f"Unknown tool {name}"
         else:
             value = str(args.get(next(iter(found.params)), ""))
             self.ui.on_tool(found.label, value)
-            result = found.func(value)
+            result = func(value)
         limit = int(self.settings["ctx"] * TOOL_RESULT_SHARE * context.CHARS_PER_TOKEN)
         if len(result) > limit:
             result = result[:limit] + "\n[...cut to fit the context window...]"

@@ -1,6 +1,6 @@
 # ask
 
-A command-line agent harness for local LLMs, with web search, page reading, file and image input, saved chats, memory and automatic context management.
+A command-line agent harness for local LLMs, with web search, page reading, search over your own documents, file and image input, saved chats, memory and automatic context management.
 
 ## Motivation
 I wanted to run AI models on my own homelab and use them from the terminal. Local models don't know anything recent, and managing them is clunky, so I built one CLI that handles chatting, tools and model management in one place.
@@ -8,7 +8,8 @@ I wanted to run AI models on my own homelab and use them from the terminal. Loca
 ## Features
 - Chat with any local model through Ollama, and switch or download models mid-chat
 - The model decides when to use tools: web search, reading full web pages, live weather and a calculator
-- Attach text files, PDFs and images, or pipe in output from other commands
+- Point it at a folder of PDFs, Word files and slides: the model searches them and says which file and page it used
+- Attach text, PDF, Word and PowerPoint files or images, or pipe in output from other commands
 - Long chats are summarized automatically so they never overflow the context window
 - Chats save automatically and can be listed, resumed or deleted
 - Memories and custom instructions that apply to every chat
@@ -21,6 +22,9 @@ I wanted to run AI models on my own homelab and use them from the terminal. Loca
 |---|---|
 | `/s question` | Force a web search |
 | `/file PATH` / `/img PATH` | Attach a file or image to your next message |
+| `/library PATH` | Set the folder that holds your folders of documents |
+| `/use FOLDER\|all\|off` | Let the model search one of those folders |
+| `/find WORDS` | Search the folder yourself and see the best matches |
 | `/think on\|off` | Let the model reason before answering |
 | `/context` / `/compact` | See how full the context is, or summarize now |
 | `/remember TEXT`, `/memory`, `/forget N\|all` | Manage memories |
@@ -39,6 +43,8 @@ Run `/help` for the full list.
 
 Before each request, the conversation size is estimated. If it's close to the context limit, older exchanges are summarized by the model into a short note, while the most recent exchanges are kept word for word.
 
+For documents, text is pulled out of each PDF, Word file and slide deck once and cached, then split into short passages. When the model calls `search_docs`, passages are ranked by keyword relevance (BM25) and the best few are returned with their file name and page. A folder small enough to fit in the context is also attached whole. No embedding model or vector database is needed.
+
 `web_fetch` only opens public addresses, so a web page can't trick the model into reading your router, server or other devices on your network.
 
 ## Project layout
@@ -49,6 +55,7 @@ Before each request, the conversation size is estimated. If it's close to the co
 | `ask/backend.py` | Ollama client (the only file that knows Ollama's API) |
 | `ask/context.py` | Token estimates and summarizing |
 | `ask/storage.py` | Settings, memories and chats on disk |
+| `ask/docs.py` | Reading and searching your folders of documents |
 | `ask/attachments.py` | Reading files and images |
 | `ask/cli.py` | Terminal interface and commands |
 
@@ -66,10 +73,11 @@ ask                       # chat
 ask "question"            # one question
 ask -s "question"         # force a search
 ask -f notes.pdf "..."    # ask about a file
+ask -u MECH260 "..."      # ask about a folder of your files
 ask -c                    # continue your last chat
 cat error.log | ask "what's wrong?"
 ```
-Settings live in `~/.config/ask/`, chats and memories in `~/.local/share/ask/`.
+Settings live in `~/.config/ask/`, chats and memories in `~/.local/share/ask/`, and text read from your documents in `~/.cache/ask/`.
 
 ## Tests
 ```

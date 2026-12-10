@@ -14,10 +14,13 @@ def fit_text(text, max_chars):
 
 
 def read_file(path, max_chars):
-    """Return (name, text, note) for a text or PDF file."""
+    """Return (name, text, note) for a text, PDF, Word or PowerPoint file."""
     path = os.path.expanduser(path)
     name = os.path.basename(path)
-    if path.lower().endswith(".pdf"):
+    if path.lower().endswith((".docx", ".pptx")):
+        from .docs import extract  # Word and PowerPoint files
+        text = "\n\n".join(f"[{label}]\n{t}" if label else t for label, t in extract(path))
+    elif path.lower().endswith(".pdf"):
         try:
             text = subprocess.run(["pdftotext", "-layout", path, "-"], capture_output=True,
                                   text=True, check=True).stdout
