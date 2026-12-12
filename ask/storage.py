@@ -18,6 +18,7 @@ DEFAULT_SETTINGS = {
     "folder": "",             # the one the model can search right now (see /use)
     "engines": {},            # other model servers, e.g. Strata (see /engine)
     "format": "rich",         # rich: render markdown and math; plain: simple text (see /format)
+    "outputs": "",            # where made files go; empty means an outputs folder in your library (see /files)
 }
 
 

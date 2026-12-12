@@ -6,7 +6,7 @@ so the same core can drive the terminal, a chat bot or a web page.
 import datetime, os, re
 from contextlib import closing
 
-from . import context, docs, storage, tools
+from . import context, docs, pdf, storage, tools
 from .attachments import fit_text, read_file, read_image
 from .backend import BackendError
 
@@ -86,6 +86,7 @@ class Session:
     def new(self):
         self.chat_id, self.title, self.pending, self.last_answer = None, "", [], ""
         self.notes = []  # changes from the user's commands, told to the model with their next message
+        self.made = []   # files the model made in this chat
         self._partial = ""
         self.messages = [{"role": "system", "content": self.system_prompt()}]
 
@@ -119,6 +120,10 @@ class Session:
         else:
             lines.append("- This model can't call tools here. ask may add web results or passages from the "
                          "user's files to their message for you.")
+        if schemas and pdf.available():
+            lines.append(f"- create_pdf makes a typeset PDF from markdown and saves it to {self.outputs_folder()}. "
+                         "Use it when the user asks for a PDF, handout, cheat sheet, report or notes to keep. "
+                         "Afterwards say what's in it and where it is, without pasting the whole document.")
         lines.append(self._folder_prompt(caps))
         vision = self.can("vision", caps)
         lines.append("- Files the user attaches with /file arrive inside their message as text, marked "
@@ -313,7 +318,27 @@ class Session:
         schemas = tools.schemas()
         if self.folder_path():
             schemas.append(docs.SEARCH_TOOL.schema())
+        if pdf.available():
+            schemas.append(pdf.PDF_TOOL.schema())
         return schemas
+
+    def outputs_folder(self):
+        """Where files the model makes are saved: your setting, an outputs folder in your
+        library (so it shows up on your other computers through the share), or ~/ask-files."""
+        if self.settings.get("outputs"):
+            return os.path.expanduser(self.settings["outputs"])
+        if self.settings.get("library") and os.path.isdir(self.settings["library"]):
+            return os.path.join(self.settings["library"], "outputs")
+        return os.path.expanduser("~/ask-files")
+
+    def _pdf_tool(self, title, content):
+        model = self.settings["model"]
+        try:
+            path, pages = pdf.make_pdf(title, content, self.outputs_folder(), model.rpartition("@")[0] or model)
+        except (OSError, RuntimeError) as e:
+            return f"Couldn't make the PDF: {e}"
+        self.made.append(path)
+        return f"Saved the PDF ({pages} page{'s' * (pages != 1)}) to {path}"
 
     def context_tokens(self):
         return context.estimate(self.messages, self.tool_schemas())
@@ -471,15 +496,17 @@ class Session:
         name, args = fn.get("name"), fn.get("arguments") or {}
         if name == docs.SEARCH_TOOL.name and self.folder_path():
             found, func = docs.SEARCH_TOOL, self._docs_tool
+        elif name == pdf.PDF_TOOL.name and pdf.available():
+            found, func = pdf.PDF_TOOL, self._pdf_tool
         else:
             found = tools.REGISTRY.get(name)
             func = found.func if found else None
         if not found:
             result = f"Unknown tool {name}"
         else:
-            value = str(args.get(next(iter(found.params)), ""))
-            self.ui.on_tool(found.label, value)
-            result = func(value)
+            values = [str(args.get(p, "")) for p in found.params]
+            self.ui.on_tool(found.label, values[0])
+            result = func(*values)
         limit = int(self.ctx() * TOOL_RESULT_SHARE * context.CHARS_PER_TOKEN)
         if len(result) > limit:
             result = result[:limit] + "\n[...cut to fit the context window...]"

@@ -4,11 +4,11 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "ask-cli"
-version = "0.9.0"
+version = "0.10.0"
 description = "A terminal agent harness for local LLMs running in Ollama"
 readme = "README.md"
 requires-python = ">=3.10"
-dependencies = ["ddgs", "requests", "rich"]
+dependencies = ["ddgs", "requests", "rich", "typst"]
 
 [project.scripts]
 ask = "ask.cli:main"

@@ -1,5 +1,5 @@
 """The terminal front end: argument parsing, the chat prompt, slash commands and display."""
-import argparse, base64, os, readline, select, shlex, signal, sys, termios, threading, tty  # noqa: F401 (readline enables line editing)
+import argparse, base64, datetime, os, readline, select, shlex, signal, sys, termios, threading, tty  # noqa: F401 (readline enables line editing)
 
 import requests
 
@@ -336,6 +336,30 @@ def think_label(value, options):
     if value == "auto":
         return "off (default)" if options == ON_OFF else "the model's default"
     return value
+
+
+@command("/files", "[FOLDER]", "list the files the model made (PDFs), or set where they go")
+def cmd_files(app, arg):
+    if arg:
+        path = os.path.abspath(os.path.expanduser(arg))
+        os.makedirs(path, exist_ok=True)
+        app.settings["outputs"] = path
+        app.save_settings()
+    folder = app.session.outputs_folder()
+    print(f"made files go to {folder}")
+    try:
+        entries = sorted((e for e in os.scandir(folder) if e.is_file()), key=lambda e: -e.stat().st_mtime)
+    except OSError:
+        entries = []
+    if not entries:
+        print(paint("  nothing yet. Ask for one, e.g. \"make me a PDF cheat sheet of ...\"", "dim"))
+    for e in entries[:15]:
+        when = datetime.datetime.fromtimestamp(e.stat().st_mtime).strftime("%b %d %H:%M")
+        print(f"  {e.name:50} " + paint(f"{e.stat().st_size / 1024:6.0f} KB  {when}", "dim"))
+    library = app.settings.get("library")
+    if library and os.path.abspath(folder).startswith(os.path.abspath(library)):
+        print(paint("  open them from your laptop through the network share, in your library's "
+                    f"{os.path.relpath(folder, library)} folder", "dim"))
 
 
 @command("/think", "[LEVEL]", "how much the model thinks first (options depend on the model)")
