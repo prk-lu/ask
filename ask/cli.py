@@ -386,6 +386,8 @@ def cmd_system(app, arg):
         return
     app.settings["system"] = "" if arg == "reset" else arg
     app.save_settings()
+    app.session.note("the user removed their custom instructions" if arg == "reset" else
+                     "the user changed their custom instructions (see the system message)")
     app.session.refresh_system()
     print("custom instructions removed" if arg == "reset" else
           "custom instructions saved, they apply to every chat until /system reset")
@@ -394,6 +396,7 @@ def cmd_system(app, arg):
 @command("/remember", "TEXT", "save a memory that applies to every chat", needs_arg=True)
 def cmd_remember(app, arg):
     n = storage.remember(arg)
+    app.session.note(f"the user saved a memory: {arg}")
     app.session.refresh_system()
     print(paint(f"remembered (memory {n})", "green"))
 
@@ -411,6 +414,7 @@ def cmd_forget(app, arg):
     if arg == "all" and not confirm("delete every memory?"):
         return
     removed = storage.forget(arg)
+    app.session.note("the user deleted " + ("all their memories" if arg == "all" else f"the memory: {removed[0]}"))
     app.session.refresh_system()
     print(f"forgot {len(removed)} memor{'y' if len(removed) == 1 else 'ies'}")
 
@@ -524,6 +528,8 @@ def cmd_format(app, arg):
     if arg == "rich" and not render.available():
         raise RuntimeError("rich formatting needs the rich package: ~/.ask-venv/bin/pip install rich")
     app.settings["format"] = arg
+    app.session.note("the user switched to rich formatting, so markdown and LaTeX now render"
+                     if arg == "rich" else "the user switched to plain text, so don't use markdown from now on")
     app.session.refresh_system()
     app.save_settings()
     if arg == "plain":

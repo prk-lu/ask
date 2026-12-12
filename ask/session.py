@@ -85,6 +85,7 @@ class Session:
 
     def new(self):
         self.chat_id, self.title, self.pending, self.last_answer = None, "", [], ""
+        self.notes = []  # changes from the user's commands, told to the model with their next message
         self._partial = ""
         self.messages = [{"role": "system", "content": self.system_prompt()}]
 
@@ -97,16 +98,7 @@ class Session:
         parts = [f"Today is {datetime.date.today():%B %d, %Y}.",
                  f"You are the model {name}, running locally on the user's own computer through a "
                  "command-line tool called ask, not on a company's cloud servers."]
-        if self.can("tools", caps):
-            parts.append(
-                "You have tools: web_search for finding things, web_fetch for reading a page in "
-                "full, get_weather for live weather and calculate for math. Use them for anything "
-                "current, recent or that you are not sure about, and always use calculate for "
-                "arithmetic. Otherwise answer from your own knowledge. When you use web results, "
-                "mention the source URLs.")
-        folder = self._folder_prompt(caps)
-        if folder:
-            parts.append(folder)
+        parts.append(self._abilities(caps))
         mem = storage.memories()
         if mem:
             parts.append("Things the user asked you to remember:\n" + "\n".join(f"- {m}" for m in mem))
@@ -115,21 +107,52 @@ class Session:
         parts.append(FORMAT_RULES.get(self.settings.get("format"), FORMAT_RULES["plain"]))
         return "\n\n".join(parts)
 
+    def _abilities(self, caps):
+        """What the model can and can't do in this session, rebuilt from the current state."""
+        lines = ["What you can do in ask right now:"]
+        schemas = self.tool_schemas(caps)
+        if schemas:
+            names = ", ".join(s["function"]["name"] for s in schemas)
+            lines.append(f"- Tools you can call: {names}. Use web_search and web_fetch for anything current, "
+                         "recent or that you are not sure about, get_weather for weather, and always calculate "
+                         "for arithmetic. Mention the source URLs when you use web results.")
+        else:
+            lines.append("- This model can't call tools here. ask may add web results or passages from the "
+                         "user's files to their message for you.")
+        lines.append(self._folder_prompt(caps))
+        vision = self.can("vision", caps)
+        lines.append("- Files the user attaches with /file arrive inside their message as text, marked "
+                     "'Contents of the file ...'. Images from /img " +
+                     ("are shown to you directly." if vision else "go to a separate model that can see (if one is installed), since you can't."))
+        lines.append("- You can't save memories yourself; the user saves them with /remember, and they're "
+                     "listed below. You can't run code, open files on the computer or see the screen.")
+        lines.append("- Commands the user can type, worth suggesting when they'd help: /search QUESTION, "
+                     "/use FOLDER (let you search a folder of their files), /file PATH, /img PATH, "
+                     "/remember TEXT, /think (how much you think first), /model NAME, /new.")
+        lines.append("Only claim abilities listed here, and don't deny the ones that are. If an earlier "
+                     "message in this chat describes different abilities, this list is the current truth.")
+        return "\n".join(lines)
+
     def _folder_prompt(self, caps):
         path = self.folder_path()
         if not path:
-            return None
+            library = self.settings.get("library")
+            folders = docs.subfolders(library) if library else []
+            if folders:
+                return (f"- The user keeps documents in folders named {', '.join(folders[:20])}, but none is "
+                        "open, so you can't read them now. If a question needs them, suggest /use NAME.")
+            return "- No folder of the user's documents is open, so you can't read their files."
         files, _ = docs.scan(path)
-        listing = "\n".join(f"- {f}" for f in files[:40])
+        listing = "\n".join(f"  - {f}" for f in files[:40])
         if len(files) > 40:
-            listing += f"\n- ...and {len(files) - 40} more"
+            listing += f"\n  - ...and {len(files) - 40} more"
         if self.can("tools", caps):
             how = ("Use search_docs to look things up in them whenever a question could be about "
                    "their course material or these files.")
         else:
             how = "Passages from these files that match each question are added to the question."
-        return (f"The user picked their folder {docs.display_name(self.settings)}, which has these "
-                f"files:\n{listing or '(none yet)'}\n{how} Say which file and page your answer comes "
+        return (f"- The user's folder {docs.display_name(self.settings)} is open to you, with these "
+                f"files:\n{listing or '(none yet)'}\n  {how} Say which file and page your answer comes "
                 "from. If the files don't cover something, say so before answering from general knowledge.")
 
     def refresh_system(self):
@@ -137,9 +160,17 @@ class Session:
 
     def set_model(self, name):
         self._prepare(name)  # e.g. start its server; if that fails, nothing changes
+        if name != self.settings["model"]:
+            self.note(f"the user switched models from {self.settings['model']} to {name}, so earlier "
+                      "replies in this chat were written by the other model")
         self.settings["model"] = name
         self.caps = self.backend.caps(name)
         self.refresh_system()
+
+    def note(self, text):
+        """Tell the model about a change the user made, with their next message."""
+        if any(m["role"] == "user" for m in self.messages[1:]):  # a fresh chat needs no history notes
+            self.notes.append(text)
 
     def _prepare(self, model):
         """Let the backend make room on the GPU (start or stop servers), reporting what it did."""
@@ -210,6 +241,9 @@ class Session:
             else:
                 images.append(item["data"])
         self.pending = []
+        if self.notes:
+            parts.insert(0, "[ask: since your last reply, " + "; ".join(self.notes) + ".]")
+            self.notes = []
         msg = {"role": "user", "content": "\n\n".join(parts + [question])}
         if images:
             msg["images"] = images
@@ -236,12 +270,17 @@ class Session:
     def use_folder(self, name, on_progress=None):
         """Let the model search a folder of documents ('off' for none). If the whole folder
         fits in the context, it's also attached to the next message. Returns a summary or None."""
+        had = self.folder_path() and docs.display_name(self.settings)
         self.settings["folder"] = docs.find_folder(self.settings, name)
         self.pending = [p for p in self.pending if not p.get("from_folder")]
         path = self.folder_path()
         if not path:
+            if had:
+                self.note(f"the user closed their folder {had}, so you can no longer search their files "
+                          "(earlier search results in this chat did come from it)")
             self.refresh_system()
             return None
+        self.note(f"the user opened their folder {docs.display_name(self.settings)} for you to search")
         self.library.refresh(path, on_progress)
         total = self.library.total_chars()
         loaded = 0 < total <= self._attach_limit()

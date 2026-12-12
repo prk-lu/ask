@@ -271,3 +271,38 @@ class TestAttachingOfficeFiles(DocsTestCase):
         content = FakeOllama.requests[0]["messages"][-1]["content"]
         self.assertIn("tip deflection", content)
         self.assertIn("[slide 2]\nMohr's circle", content)
+
+
+class TestModelKnowsWhatItCanDo(DocsTestCase):
+    def test_abilities_follow_the_folder(self):
+        s = self.make_session(library=self.library)
+        prompt = s.messages[0]["content"]
+        self.assertIn("folders named APSC101, MECH260, but none is open", prompt)
+        self.assertNotIn("search_docs", prompt)
+        s.use_folder("MECH260")
+        s.ask("hi")
+        prompt = FakeOllama.requests[-1]["messages"][0]["content"]
+        self.assertIn("calculate, web_search, web_fetch, get_weather, search_docs", prompt)
+        self.assertIn("folder MECH260 is open to you", prompt)
+        self.assertIn("  - labs/lab3.docx", prompt)
+
+    def test_commands_are_told_to_the_model(self):
+        s = self.make_session(library=self.library)
+        s.use_folder("MECH260")            # fresh chat: nothing to explain yet
+        s.ask("what's in lab 3?")
+        self.assertNotIn("[ask:", FakeOllama.requests[-1]["messages"][-1]["content"])
+        s.use_folder("off")
+        s.ask("and now?")
+        last = FakeOllama.requests[-1]["messages"][-1]["content"]
+        self.assertTrue(last.startswith("[ask: since your last reply, the user closed their folder MECH260"))
+        self.assertTrue(last.endswith("and now?"))
+        s.ask("again")                     # each note is told once
+        self.assertEqual(FakeOllama.requests[-1]["messages"][-1]["content"], "again")
+
+    def test_model_switch_is_noted(self):
+        FakeOllama.models = {"fake:latest": ["completion", "tools"], "other:latest": ["completion", "tools"]}
+        s = self.make_session()
+        s.ask("hello")
+        s.set_model("other")
+        s.ask("who wrote that?")
+        self.assertIn("switched models from fake to other", FakeOllama.requests[-1]["messages"][-1]["content"])

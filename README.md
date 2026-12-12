@@ -46,6 +46,8 @@ Run `/help` for the full list.
 3. The CLI runs the tool and adds the result to the conversation.
 4. This repeats until the model gives a final answer.
 
+Before each message, ask rebuilds the model's instructions from the current state: which tools it has right now, whether a folder of your files is open, how attachments reach it and which commands you can use. When you change something mid-chat (open or close a folder, switch models, change formatting or memories), a short note is added to your next message, so the model never gets confused about what it can do.
+
 Before each request, the conversation size is estimated. If it's close to the context limit, older exchanges are summarized by the model into a short note, while the most recent exchanges are kept word for word.
 
 For documents, text is pulled out of each PDF, Word file and slide deck once and cached, then split into short passages. When the model calls `search_docs`, passages are ranked by keyword relevance (BM25) and the best few are returned with their file name and page. A folder small enough to fit in the context is also attached whole. No embedding model or vector database is needed.

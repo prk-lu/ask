@@ -178,3 +178,13 @@ class TestFormat(CliTestCase):
         session.settings["format"] = "plain"
         session.refresh_system()
         self.assertIn("Never use markdown", session.messages[0]["content"])
+
+
+class TestCommandNotes(CliTestCase):
+    def test_memory_and_format_changes_reach_the_model(self):
+        FakeOllama.replies = [say("hi"), say("ok")]
+        self.chat("hello", "/remember I study chemistry", "/format plain", "next")
+        last = FakeOllama.requests[-1]["messages"][-1]["content"]
+        self.assertIn("the user saved a memory: I study chemistry", last)
+        self.assertIn("switched to plain text", last)
+        self.assertIn("I study chemistry", FakeOllama.requests[-1]["messages"][0]["content"])
