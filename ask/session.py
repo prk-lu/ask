@@ -334,7 +334,8 @@ class Session:
     def _pdf_tool(self, title, content):
         model = self.settings["model"]
         try:
-            path, pages = pdf.make_pdf(title, content, self.outputs_folder(), model.rpartition("@")[0] or model)
+            path, pages = pdf.make_pdf(title, content, self.outputs_folder(), model.rpartition("@")[0] or model,
+                                       self.settings.get("pdf_style", "minimal"))
         except (OSError, RuntimeError) as e:
             return f"Couldn't make the PDF: {e}"
         self.made.append(path)

@@ -89,3 +89,25 @@ class TestModelMakesPdfs(AskTestCase):
             out = self.quiet(cli.main, [])[1]
         self.assertIn(f"made files go to {out_dir}", out)
         self.assertIn("lab-report.pdf", out)
+
+
+class TestStyles(AskTestCase):
+    def test_both_styles_typeset(self):
+        md = "## Part\n\n| A | B |\n|---|---|\n| 1 | 2 |\n\n$x^2$ and [link](https://example.com)"
+        for style in ("minimal", "classic"):
+            path, _ = pdf.make_pdf(f"Style {style}", md, os.path.join(self.tmp.name, "out"), style=style)
+            self.assertTrue(os.path.getsize(path) > 1000, style)
+        self.assertIn("stroke: 0.5pt + black", markdown_to_typst("| A |\n|---|\n| 1 |", grid=True))
+        self.assertIn('"Calibri"', pdf.document("T", "x", style="minimal"))
+        self.assertNotIn("Made with ask", pdf.document("T", "x", style="minimal"))
+        self.assertIn("Made with ask", pdf.document("T", "x", style="classic"))
+
+    def test_pdf_command(self):
+        from ask import cli
+        storage.save_settings(dict(storage.load_settings(), model="fake"))
+        with mock.patch.object(cli, "OLLAMA_URL", self.ollama_url), \
+                mock.patch("builtins.input", side_effect=["/pdf", "/pdf classic", "/bye"]):
+            out = self.quiet(cli.main, [])[1]
+        self.assertIn("PDF style is minimal", out)
+        self.assertIn("PDFs will use the classic style", out)
+        self.assertEqual(storage.load_settings()["pdf_style"], "classic")

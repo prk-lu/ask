@@ -338,6 +338,19 @@ def think_label(value, options):
     return value
 
 
+@command("/pdf", "[minimal|classic]", "the look of PDFs the model makes")
+def cmd_pdf(app, arg):
+    from . import pdf
+    if arg not in pdf.STYLES:
+        print(f"PDF style is {app.settings['pdf_style']}. Switch with /pdf minimal or /pdf classic")
+        print(paint("  minimal: like a new Word document. classic: serif text, coloured headings, "
+                    "striped tables and page numbers", "dim"))
+        return
+    app.settings["pdf_style"] = arg
+    app.save_settings()
+    print(f"PDFs will use the {arg} style")
+
+
 @command("/files", "[FOLDER]", "list the files the model made (PDFs), or set where they go")
 def cmd_files(app, arg):
     if arg:

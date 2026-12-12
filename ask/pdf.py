@@ -169,8 +169,9 @@ def _string(text):
 
 
 class Converter:
-    def __init__(self, maths):
+    def __init__(self, maths, grid=False):
         self.maths = maths  # placeholder -> Typst math
+        self.grid = grid    # plain grid tables (minimal style) instead of ruled, striped ones
 
     def inline(self, node):
         out = []
@@ -252,6 +253,9 @@ class Converter:
                 cells.append(f"[{content}]")
             cells += ["[]"] * (columns - len(tr.children))
         last = len(rows) - 1
+        if self.grid:
+            return (f"#table(columns: {columns}, align: ({', '.join(aligns)}), stroke: 0.5pt + black,\n"
+                    f"  table.header({', '.join(cells[:columns])}),\n  {', '.join(cells[columns:])})")
         return (f"#table(columns: {columns}, align: ({', '.join(aligns)}),\n"
                 f"  stroke: (x, y) => (top: if y == 0 {{ 0.9pt + ink }} else if y == 1 {{ 0.5pt + ink }},"
                 f" bottom: if y == {last} {{ 0.9pt + ink }}),\n"
@@ -264,7 +268,7 @@ _MATH = re.compile(r"\$\$(?P<d1>.+?)\$\$|\\\[(?P<d2>.+?)\\\]|\\\((?P<i1>.+?)\\\)
 _CODE = re.compile(r"(```.*?(?:```|$)|`[^`\n]*`)", re.S)
 
 
-def markdown_to_typst(markdown, plain_math=False):
+def markdown_to_typst(markdown, plain_math=False, grid=False):
     """Typst markup for a markdown document. plain_math shows every equation as Unicode text."""
     maths = {}
 
@@ -279,7 +283,7 @@ def markdown_to_typst(markdown, plain_math=False):
     parts = _CODE.split(markdown)  # math is only looked for outside code
     held = "".join(p if n % 2 else _MATH.sub(hold, p) for n, p in enumerate(parts))
     md = MarkdownIt("commonmark", {"html": False}).enable(["table", "strikethrough"])
-    return Converter(maths).blocks(SyntaxTreeNode(md.parse(held)).children)
+    return Converter(maths, grid).blocks(SyntaxTreeNode(md.parse(held)).children)
 
 
 # ---------- the document ----------
@@ -329,10 +333,40 @@ TEMPLATE = r"""
 """
 
 
-def document(title, markdown, byline="", plain_math=False):
-    body = markdown_to_typst(markdown, plain_math)
+# Like a new Word document: Calibri-style text, black headings, simple grid tables, no decoration.
+# Uses the computer's fonts: Calibri or Aptos if installed, else Carlito (a free Calibri look-alike:
+# sudo apt install fonts-crosextra-carlito), else whatever sans-serif font is there.
+MINIMAL = r"""
+#let ink = black
+#let head = none
+#let zebra = none
+#set document(title: TITLE, author: "ask")
+#set page(paper: "us-letter", margin: 2.54cm)
+#set text(font: ("Aptos", "Calibri", "Carlito", "Liberation Sans", "DejaVu Sans"), size: 11pt, lang: "en")
+#set par(justify: false, leading: 0.6em, spacing: 0.9em)
+#show math.equation: set text(font: ("Cambria Math", "New Computer Modern Math"))
+#show heading: set text(weight: "bold")
+#show heading.where(level: 1): it => block(above: 1.4em, below: 0.6em, sticky: true, text(16pt, it.body))
+#show heading.where(level: 2): it => block(above: 1.2em, below: 0.5em, sticky: true, text(13pt, it.body))
+#show heading.where(level: 3): it => block(above: 1em, below: 0.4em, sticky: true, text(11pt, it.body))
+#show raw: set text(font: ("Consolas", "Liberation Mono", "DejaVu Sans Mono"), size: 9.5pt)
+#show raw.where(block: true): block.with(fill: luma(246), inset: 8pt, width: 100%)
+#show link: it => underline(text(fill: rgb("#0563c1"), it))
+#set table(inset: (x: 6pt, y: 4pt))
+#show table: set par(justify: false)
+#show table.cell.where(y: 0): set text(weight: "bold")
+#show quote.where(block: true): it => pad(left: 1.5em, emph(it.body))
+
+#block(below: 1em, text(26pt, TITLE))
+
+"""
+STYLES = {"classic": TEMPLATE, "minimal": MINIMAL}
+
+
+def document(title, markdown, byline="", plain_math=False, style="minimal"):
+    body = markdown_to_typst(markdown, plain_math, grid=style == "minimal")
     date = datetime.date.today().strftime("%B %-d, %Y")
-    head = (TEMPLATE.replace("BYLINE", f'[ ({escape(byline)})]' if byline else '[]')
+    head = (STYLES.get(style, MINIMAL).replace("BYLINE", f'[ ({escape(byline)})]' if byline else '[]')
             .replace("TITLE", _string(title)).replace("DATE", _string(date)))
     return head + body + "\n"
 
@@ -350,7 +384,7 @@ def slug(title):
     return s[:60] or "document"
 
 
-def make_pdf(title, markdown, folder, byline=""):
+def make_pdf(title, markdown, folder, byline="", style="minimal"):
     """Typeset and save a PDF. Returns (path, pages)."""
     if not available():
         raise RuntimeError("making PDFs needs the typst package: pip install typst")
@@ -366,9 +400,9 @@ def make_pdf(title, markdown, folder, byline=""):
         pdf, last_error = None, None
         for plain_math in (False, True):  # if typeset equations fail, show them as text instead
             with open(source, "w", encoding="utf-8") as f:
-                f.write(document(title, markdown, byline, plain_math))
-            try:
-                pdf = typst.compile(source, ignore_system_fonts=True)
+                f.write(document(title, markdown, byline, plain_math, style))
+            try:  # classic uses only Typst's own fonts; minimal looks for Calibri-like ones on the computer
+                pdf = typst.compile(source, ignore_system_fonts=style == "classic")
                 break
             except Exception as e:  # typst raises its own error types
                 last_error = e
