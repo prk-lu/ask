@@ -1,10 +1,11 @@
 """The terminal front end: argument parsing, the chat prompt, slash commands and display."""
-import argparse, base64, os, readline, select, signal, sys, termios, threading, tty  # noqa: F401 (readline enables line editing)
+import argparse, base64, os, readline, select, shlex, signal, sys, termios, threading, tty  # noqa: F401 (readline enables line editing)
 
 import requests
 
 from . import __version__, context, docs, storage
-from .backend import BackendError, Ollama
+
+from .backend import BackendError, Engine, Router
 from .session import UI, Session
 
 # ---------- colours ----------
@@ -436,10 +437,18 @@ def cmd_model(app, arg):
     if not arg:
         for m in backend.models():
             current = m["name"] in (app.settings["model"], app.settings["model"] + ":latest")
-            line = f" {'*' if current else ' '} {m['name']:55} {m.get('size', 0) / 1e9:5.1f} GB"
+            if m.get("engine"):
+                where = f"on {m['engine']}, " + ("running" if m["running"] else "starts when used")
+            else:
+                where = f"{m.get('size', 0) / 1e9:5.1f} GB"
+            line = f" {'*' if current else ' '} {m['name']:55} {where}"
             print(paint(line, "bold", "cyan") if current else line)
         print("switch with /model NAME (any Ollama or hf.co/... name; new ones get downloaded)")
         return
+    arg = getattr(backend, "resolve", lambda name: name)(arg)
+    engine, _ = getattr(backend, "split", lambda name: (None, name))(arg)
+    if engine and not backend.has_model(arg):
+        raise RuntimeError(f"{engine.name} doesn't serve {arg.rpartition('@')[0]}. See /model for what it has")
     if not backend.has_model(arg):
         if not confirm(f"{arg} isn't downloaded. Download it now?"):
             return
@@ -476,11 +485,13 @@ def cmd_ctx(app, arg):
     app.settings["ctx"] = int(arg)
     app.save_settings()
     print(f"context length set to {arg} (applies from your next message)")
+    if app.session.ctx() < int(arg):
+        print(f"  {app.settings['model']}'s server only allows {app.session.ctx()}, so that's what it gets")
 
 
 @command("/context", "", "how full the context window is")
 def cmd_context(app, arg):
-    used, ctx = app.session.context_tokens(), app.settings["ctx"]
+    used, ctx = app.session.context_tokens(), app.session.ctx()
     print(f"~{used:,} of {ctx:,} tokens used ({used / ctx:.0%}). Older messages get summarized "
           f"automatically past ~{context.budget(ctx):,}.")
 
@@ -500,11 +511,80 @@ def cmd_ps(app, arg):
     if not models:
         print("nothing loaded right now (the model loads on your next message)")
     for m in models:
+        if m.get("engine"):
+            print(f"{m['name']}: running in {m['engine']}, context {m.get('context_length') or '?'}")
+            continue
         size, vram = m.get("size", 0), m.get("size_vram", 0)
         gpu = vram / size * 100 if size else 0
         where = "100% GPU" if gpu >= 99.5 else f"{gpu:.0f}% GPU / {100 - gpu:.0f}% CPU (slower)"
         print(f"{m['name']}: {size / 1e9:.1f} GB loaded, {where}, "
               f"context {m.get('context_length', app.settings['ctx'])}")
+
+
+@command("/engine", "[add|remove|start|stop] ...", "other model servers ask can use, e.g. Strata")
+def cmd_engine(app, arg):
+    words = shlex.split(arg)
+    engines = app.settings["engines"]
+    if not words:
+        if not engines:
+            print("no engines yet. Add one with:")
+        for name, cfg in engines.items():
+            engine = Engine(name, cfg)
+            known, live = engine.models()
+            state = paint("running", "green") if live else "off"
+            print(f"  {name}  {cfg['url']}  {state}")
+            for mid in known:
+                print(f"    {mid}@{name}")
+            for key in ("start", "stop"):
+                if cfg.get(key):
+                    print(paint(f"    {key}: {cfg[key]}", "dim"))
+        print(paint('  /engine add NAME URL [--start "COMMAND"] [--stop "COMMAND"]\n'
+                    "  /engine start NAME | stop NAME | remove NAME", "dim"))
+        return
+    action, rest = words[0], words[1:]
+    if action == "add":
+        if len(rest) < 2:
+            raise RuntimeError('usage: /engine add NAME URL [--start "COMMAND"] [--stop "COMMAND"]')
+        name, url, options = rest[0], rest[1], rest[2:]
+        if "@" in name or "/" in name:
+            raise RuntimeError("engine names can't contain @ or /")
+        cfg = {"url": url, "models": engines.get(name, {}).get("models", {})}
+        while options:
+            flag = options.pop(0)
+            if flag not in ("--start", "--stop", "--api-key") or not options:
+                raise RuntimeError(f"didn't understand {flag}. Put commands in quotes after --start or --stop")
+            cfg[flag[2:].replace("-", "_")] = options.pop(0)
+        engines[name] = cfg
+        known, live = Engine(name, cfg).models()
+        app.save_settings()
+        print(f"added {name}" + (f": serving {', '.join(f'{m}@{name}' for m in known)}" if live
+                                 else " (not running right now; it's listed in /model once it has run)"))
+        return
+    if not rest or rest[0] not in engines:
+        raise RuntimeError(f"no engine called {rest[0] if rest else '(none given)'}. See /engine")
+    name = rest[0]
+    engine = Engine(name, engines[name])
+    if action == "remove":
+        del engines[name]
+        if app.settings["model"].endswith("@" + name):
+            print(paint(f"you were using {app.settings['model']}. Pick another model with /model", "yellow"))
+        app.save_settings()
+        print(f"removed {name}")
+    elif action == "start":
+        if engine.running():
+            print(f"{name} is already running")
+        else:
+            print(f"starting {name} ...")
+            engine.start()
+            app.save_settings()
+            print(f"{name} is ready")
+    elif action == "stop":
+        if not engines[name].get("stop"):
+            raise RuntimeError(f"ask doesn't know how to stop {name}. Add a --stop command with /engine add")
+        engine.stop()
+        print(f"stopped {name}")
+    else:
+        raise RuntimeError(f"unknown action {action}. Use add, remove, start or stop")
 
 
 @command("/settings", "", "show all settings and where things are stored")
@@ -516,6 +596,7 @@ def cmd_settings(app, arg):
     print(f"thinking  {'on' if s['think'] else 'off'}")
     print(f"stats     {'on' if s['stats'] else 'off'}")
     print(f"system    {s['system'] or '(none)'}")
+    print(f"engines   {', '.join(s['engines']) or '(none)'}")
     print(f"library   {s['library'] or '(none)'}")
     print(f"folder    {docs.display_name(s) if app.session.folder_path() else '(none)'}")
     print(f"memories  {len(storage.memories())}")
@@ -577,7 +658,7 @@ def main(argv=None):
         overrides["think"], settings["think"] = settings["think"], True
 
     one_shot = bool(args.question)
-    session = Session(Ollama(OLLAMA_URL), settings, TerminalUI(settings), autosave=not one_shot)
+    session = Session(Router(OLLAMA_URL, settings["engines"]), settings, TerminalUI(settings), autosave=not one_shot)
     app = App(session, overrides)
 
     try:
@@ -613,7 +694,7 @@ def main(argv=None):
     elif session.folder_path():
         print(paint("searching your folder ", "dim") + paint(docs.display_name(settings), "cyan"))
     print(paint("chatting with ", "dim") + paint(settings["model"], "bold", "cyan")
-          + paint(f" (context {settings['ctx']}). /help for commands.", "dim"))
+          + paint(f" (context {session.ctx()}). /help for commands.", "dim"))
     while True:
         try:
             line = input("\n" + prompt_text()).strip()

@@ -7,6 +7,7 @@ I wanted to run AI models on my own homelab and use them from the terminal. Loca
 
 ## Features
 - Chat with any local model through Ollama, and switch or download models mid-chat
+- Also use servers with an OpenAI-compatible API (Strata, llama.cpp, LM Studio, vLLM). ask starts and stops them so they take turns on the GPU with Ollama
 - The model decides when to use tools: web search, reading full web pages, live weather and a calculator
 - Point it at a folder of PDFs, Word files and slides: the model searches them and says which file and page it used
 - Attach text, PDF, Word and PowerPoint files or images, or pipe in output from other commands
@@ -32,6 +33,7 @@ I wanted to run AI models on my own homelab and use them from the terminal. Loca
 | `/chats`, `/load N`, `/delete N\|all`, `/new` | Manage saved chats |
 | `/clear` | Clear the screen (the chat carries on) |
 | `/model [NAME]`, `/vision [NAME]` | List or switch models |
+| `/engine add NAME URL --start "..." --stop "..."` | Add another model server; also `/engine start\|stop\|remove NAME` |
 | `/ctx N`, `/ps`, `/stats`, `/copy`, `/settings` | Context length, GPU usage, speed, clipboard, settings |
 
 Run `/help` for the full list.
@@ -46,6 +48,8 @@ Before each request, the conversation size is estimated. If it's close to the co
 
 For documents, text is pulled out of each PDF, Word file and slide deck once and cached, then split into short passages. When the model calls `search_docs`, passages are ranked by keyword relevance (BM25) and the best few are returned with their file name and page. A folder small enough to fit in the context is also attached whole. No embedding model or vector database is needed.
 
+Models on other servers are named `MODEL@ENGINE`, for example `qwen4-35b-a3b-compact@strata`. When you switch to one, ask unloads Ollama's model, runs the engine's start command and waits until it's ready. Switching back runs its stop command. Messages are translated to the OpenAI format on the way out and back, so tools, document search and saved chats work the same on either.
+
 `web_fetch` only opens public addresses, so a web page can't trick the model into reading your router, server or other devices on your network.
 
 ## Project layout
@@ -53,7 +57,7 @@ For documents, text is pulled out of each PDF, Word file and slide deck once and
 |---|---|
 | `ask/session.py` | The agent: conversation, tool loop, context management |
 | `ask/tools.py` | Tools, registered with a `@tool` decorator |
-| `ask/backend.py` | Ollama client (the only file that knows Ollama's API) |
+| `ask/backend.py` | Model servers: Ollama, OpenAI-compatible engines, and the router that swaps them |
 | `ask/context.py` | Token estimates and summarizing |
 | `ask/storage.py` | Settings, memories and chats on disk |
 | `ask/docs.py` | Reading and searching your folders of documents |
@@ -64,7 +68,7 @@ The session reports events (tokens, tool calls, notices) to a UI object instead 
 
 ## Requirements
 - Python 3.10+
-- Ollama with a tool-calling model (tested with Gemma 4 12B and Qwen3.8 27B)
+- Ollama with a tool-calling model (tested with Gemma 4 12B and Qwen3.8 27B), and optionally an OpenAI-compatible server such as Strata (tested with Qwen4-35B-A3B)
 - `poppler-utils` for PDFs
 
 ## Install and use

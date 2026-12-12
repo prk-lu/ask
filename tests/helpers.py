@@ -21,12 +21,13 @@ class FakeOllama(BaseHTTPRequestHandler):
     replies = []    # list of lists of chunks, one list per /api/chat call
     requests = []   # bodies sent to /api/chat (not counting summaries)
     summaries = []  # bodies of summary requests
+    unloaded = []   # models asked to leave the GPU
     summary = "They talked about boats."
 
     @classmethod
     def reset(cls):
         cls.models = {"fake:latest": ["completion", "tools"]}
-        cls.replies, cls.requests, cls.summaries = [], [], []
+        cls.replies, cls.requests, cls.summaries, cls.unloaded = [], [], [], []
         cls.summary = "They talked about boats."
 
     def _send(self, body):
@@ -46,6 +47,9 @@ class FakeOllama(BaseHTTPRequestHandler):
         if self.path == "/api/show":
             name = body["model"] if body["model"] in self.models else body["model"] + ":latest"
             return self._send(json.dumps({"capabilities": self.models.get(name, [])}).encode())
+        if self.path == "/api/generate":  # keep_alive 0 = unload
+            FakeOllama.unloaded.append(body["model"])
+            return self._send(b"{}")
         if body["messages"][0]["content"] == context.SUMMARY_PROMPT:
             FakeOllama.summaries.append(body)
             chunks = [{"message": {"content": FakeOllama.summary}}]
@@ -94,6 +98,7 @@ class AskTestCase(unittest.TestCase):
     @classmethod
     def tearDownClass(cls):
         cls.server.shutdown()
+        cls.server.server_close()
 
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()

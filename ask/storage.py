@@ -5,7 +5,7 @@ memories  ~/.local/share/ask/memory.json
 chats     ~/.local/share/ask/chats/<id>.json
 text read from your documents, so each file is only read once: ~/.cache/ask/docs/
 """
-import datetime, json, os
+import copy, datetime, json, os
 
 DEFAULT_SETTINGS = {
     "model": "gemma-plain",   # model used for chats
@@ -16,6 +16,7 @@ DEFAULT_SETTINGS = {
     "system": "",             # extra instructions added to every chat
     "library": "",            # folder holding your folders of documents (see /library)
     "folder": "",             # the one the model can search right now (see /use)
+    "engines": {},            # other model servers, e.g. Strata (see /engine)
 }
 
 
@@ -61,7 +62,7 @@ def write_json(path, data):
 # ---------- settings ----------
 
 def load_settings():
-    settings = dict(DEFAULT_SETTINGS)
+    settings = copy.deepcopy(DEFAULT_SETTINGS)
     saved = read_json(config_file(), {})
     settings.update({k: v for k, v in saved.items() if k in DEFAULT_SETTINGS})
     if os.getenv("ASK_MODEL"):

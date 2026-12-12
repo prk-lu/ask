@@ -48,7 +48,10 @@ class Session:
         return feature in caps or (not caps and feature == "tools")  # unknown: assume tools work
 
     def system_prompt(self, caps=None):
-        parts = [f"Today is {datetime.date.today():%B %d, %Y}."]
+        name = self.settings["model"].rpartition("@")[0] or self.settings["model"]
+        parts = [f"Today is {datetime.date.today():%B %d, %Y}.",
+                 f"You are the model {name}, running locally on the user's own computer through a "
+                 "command-line tool called ask, not on a company's cloud servers."]
         if self.can("tools", caps):
             parts.append(
                 "You have tools: web_search for finding things, web_fetch for reading a page in "
@@ -89,9 +92,22 @@ class Session:
         self.messages[0] = {"role": "system", "content": self.system_prompt()}
 
     def set_model(self, name):
+        self._prepare(name)  # e.g. start its server; if that fails, nothing changes
         self.settings["model"] = name
         self.caps = self.backend.caps(name)
         self.refresh_system()
+
+    def _prepare(self, model):
+        """Let the backend make room on the GPU (start or stop servers), reporting what it did."""
+        prepare = getattr(self.backend, "prepare", None)
+        if prepare:
+            for note in prepare(model):
+                self.ui.on_notice(note)
+
+    def ctx(self):
+        """Context length to use: your setting, capped at what the model's server allows."""
+        limit = getattr(self.backend, "context_limit", lambda m: None)(self.settings["model"])
+        return min(self.settings["ctx"], limit) if limit else self.settings["ctx"]
 
     # ---------- saving and loading ----------
 
@@ -114,7 +130,7 @@ class Session:
     # ---------- attachments ----------
 
     def _attach_limit(self):
-        return int(self.settings["ctx"] * ATTACH_SHARE * context.CHARS_PER_TOKEN)
+        return int(self.ctx() * ATTACH_SHARE * context.CHARS_PER_TOKEN)
 
     def attach_file(self, path):
         name, text, note = read_file(path, self._attach_limit())
@@ -208,7 +224,7 @@ class Session:
 
     def fit_context(self):
         """Make sure the conversation fits before sending it."""
-        limit = context.budget(self.settings["ctx"])
+        limit = context.budget(self.ctx())
         if self.context_tokens() > limit:
             self.compact()
         if self.context_tokens() > limit:
@@ -223,7 +239,7 @@ class Session:
         try:
             summary = self.backend.complete(self.settings["model"], [
                 {"role": "system", "content": context.SUMMARY_PROMPT},
-                {"role": "user", "content": context.transcript(old, max_chars)}], self.settings["ctx"])
+                {"role": "user", "content": context.transcript(old, max_chars)}], self.ctx())
         except BackendError:
             summary = ""
         if summary.strip():
@@ -314,7 +330,7 @@ class Session:
             self.ui.on_stopped()
         except BackendError as e:
             self._close_open_calls()
-            self.ui.on_notice(f"error from Ollama: {e}")
+            self.ui.on_notice(f"error: {e}")
         finally:
             if model != self.settings["model"] and msg.get("images"):
                 # later turns go back to the main model, which can't read the image
@@ -327,9 +343,10 @@ class Session:
         self._partial = ""
         text, calls, stats = "", [], {}
         think = self.settings["think"] if self.can("thinking", caps) else None
+        self._prepare(model)
         if model != self.settings["model"]:
             self.messages[0] = {"role": "system", "content": self.system_prompt(caps)}
-        stream = self.backend.chat(model, self.messages, self.settings["ctx"],
+        stream = self.backend.chat(model, self.messages, self.ctx(),
                                    tools=self.tool_schemas(caps), think=think)
         try:
             with closing(stream):
@@ -363,7 +380,7 @@ class Session:
             value = str(args.get(next(iter(found.params)), ""))
             self.ui.on_tool(found.label, value)
             result = func(value)
-        limit = int(self.settings["ctx"] * TOOL_RESULT_SHARE * context.CHARS_PER_TOKEN)
+        limit = int(self.ctx() * TOOL_RESULT_SHARE * context.CHARS_PER_TOKEN)
         if len(result) > limit:
             result = result[:limit] + "\n[...cut to fit the context window...]"
         return {"role": "tool", "tool_name": name or "", "content": result}
