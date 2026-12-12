@@ -3,7 +3,9 @@ import argparse, base64, os, readline, select, shlex, signal, sys, termios, thre
 
 import requests
 
-from . import __version__, context, docs, storage
+import re
+
+from . import __version__, context, docs, render, storage
 
 from .backend import BackendError, Engine, Router
 from .session import UI, Session
@@ -70,13 +72,21 @@ class TerminalUI(UI):
 
     def __init__(self, settings):
         self.settings = settings
-        self.mode = None  # what's currently being printed: None, "think" or "text"
+        self.mode = None      # what's currently being printed: None, "think" or "text"
+        self.markdown = None  # the reply being rendered, in rich mode
+
+    def _rich(self):
+        return self.settings.get("format") == "rich" and render.available() and sys.stdout.isatty()
 
     def _end_line(self):
         if self.mode == "think":
             print("\033[0m" if color_on() else "")
         elif self.mode == "text":
-            print()
+            if self.markdown:
+                self.markdown.finish()
+                self.markdown = None
+            else:
+                print()
         self.mode = None
 
     def on_thinking(self, text):
@@ -90,7 +100,12 @@ class TerminalUI(UI):
         if self.mode == "think":
             print(("\033[0m" if color_on() else "") + "\n")
         self.mode = "text"
-        print(text, end="", flush=True)
+        if self._rich():
+            if self.markdown is None:
+                self.markdown = render.MarkdownStream(color=color_on())
+            self.markdown.add(text)
+        else:
+            print(text, end="", flush=True)
 
     def on_tool(self, label, value):
         self._end_line()
@@ -469,6 +484,32 @@ def cmd_model(app, arg):
         print("  no tool calling: /s still works, but automatic search, reading, weather and math are off")
 
 
+FORMAT_WORDS = re.compile(r"markdown|format|plain|simple|asterisk|\*\*|bold|bullet|heading", re.I)
+
+
+@command("/format", "rich|plain", "rich: render markdown and math; plain: simple text only")
+def cmd_format(app, arg):
+    if arg not in ("rich", "plain"):
+        print(f"format is {app.settings['format']}. Switch with /format rich or /format plain")
+        return
+    if arg == "rich" and not render.available():
+        raise RuntimeError("rich formatting needs the rich package: ~/.ask-venv/bin/pip install rich")
+    app.settings["format"] = arg
+    app.session.refresh_system()
+    app.save_settings()
+    if arg == "plain":
+        print("plain text from now on: the model is told not to use markdown")
+        return
+    print("rich formatting on: the model may use headings, bold, lists, tables, code blocks and LaTeX "
+          "math, and they're drawn properly")
+    clashes = [(n, m) for n, m in enumerate(storage.memories(), 1) if FORMAT_WORDS.search(m)]
+    for n, m in clashes:
+        print(paint(f"  memory {n} may ask for plain replies: \"{m}\". Remove it with /forget {n}", "yellow"))
+    if app.settings["system"] and FORMAT_WORDS.search(app.settings["system"]):
+        print(paint(f"  your custom instructions mention formatting: \"{app.settings['system']}\". "
+                    "Change them with /system TEXT or /system reset", "yellow"))
+
+
 @command("/vision", "[NAME]", "model to use for images when the main one can't read them")
 def cmd_vision(app, arg):
     if arg:
@@ -596,6 +637,7 @@ def cmd_settings(app, arg):
     print(f"thinking  {'on' if s['think'] else 'off'}")
     print(f"stats     {'on' if s['stats'] else 'off'}")
     print(f"system    {s['system'] or '(none)'}")
+    print(f"format    {s['format']}")
     print(f"engines   {', '.join(s['engines']) or '(none)'}")
     print(f"library   {s['library'] or '(none)'}")
     print(f"folder    {docs.display_name(s) if app.session.folder_path() else '(none)'}")

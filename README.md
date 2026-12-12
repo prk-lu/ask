@@ -7,7 +7,7 @@ I wanted to run AI models on my own homelab and use them from the terminal. Loca
 
 ## Features
 - Chat with any local model through Ollama, and switch or download models mid-chat
-- Also use servers with an OpenAI-compatible API (Strata, llama.cpp, LM Studio, vLLM). ask starts and stops them so they take turns on the GPU with Ollama
+- Also use other local model programs with an OpenAI-compatible API (Strata, llama.cpp, LM Studio, vLLM). ask starts and stops them so they take turns on the GPU with Ollama
 - The model decides when to use tools: web search, reading full web pages, live weather and a calculator
 - Point it at a folder of PDFs, Word files and slides: the model searches them and says which file and page it used
 - Attach text, PDF, Word and PowerPoint files or images, or pipe in output from other commands
@@ -15,6 +15,7 @@ I wanted to run AI models on my own homelab and use them from the terminal. Loca
 - Chats save automatically and can be listed, resumed or deleted
 - Memories and custom instructions that apply to every chat
 - Thinking mode for reasoning models, speed stats, and copy-to-clipboard over SSH
+- Replies are drawn as formatted markdown (headings, lists, tables, highlighted code) with math turned into readable Unicode, e.g. `\frac{PL^3}{3EI}` becomes (P L³)/(3 E I). `/format plain` switches back to simple text
 - Press Esc to stop a reply mid-answer
 - No API keys needed
 
@@ -27,6 +28,7 @@ I wanted to run AI models on my own homelab and use them from the terminal. Loca
 | `/use FOLDER\|all\|off` | Let the model search one of those folders |
 | `/find WORDS` | Search the folder yourself and see the best matches |
 | `/think on\|off` | Let the model reason before answering |
+| `/format rich\|plain` | Formatted markdown and math, or plain text |
 | `/context` / `/compact` | See how full the context is, or summarize now |
 | `/remember TEXT`, `/memory`, `/forget N\|all` | Manage memories |
 | `/system TEXT` / `/system reset` | Set or remove custom instructions |
@@ -48,7 +50,7 @@ Before each request, the conversation size is estimated. If it's close to the co
 
 For documents, text is pulled out of each PDF, Word file and slide deck once and cached, then split into short passages. When the model calls `search_docs`, passages are ranked by keyword relevance (BM25) and the best few are returned with their file name and page. A folder small enough to fit in the context is also attached whole. No embedding model or vector database is needed.
 
-Models on other servers are named `MODEL@ENGINE`, for example `qwen4-35b-a3b-compact@strata`. When you switch to one, ask unloads Ollama's model, runs the engine's start command and waits until it's ready. Switching back runs its stop command. Messages are translated to the OpenAI format on the way out and back, so tools, document search and saved chats work the same on either.
+Besides Ollama, ask can use other programs on the same machine that run models, called engines here (for example Strata). Their models are named `MODEL@ENGINE`, such as `qwen4-35b-a3b-compact@strata`. When you switch to one, ask unloads Ollama's model to free the GPU, runs the engine's start command and waits until it's ready. Switching back runs its stop command. Engines speak the OpenAI-style message format (a common layout for requests, not OpenAI's servers), so ask converts messages to that layout and back. Everything stays on your computer, and tools, document search and saved chats work the same on either.
 
 `web_fetch` only opens public addresses, so a web page can't trick the model into reading your router, server or other devices on your network.
 
@@ -62,6 +64,7 @@ Models on other servers are named `MODEL@ENGINE`, for example `qwen4-35b-a3b-com
 | `ask/storage.py` | Settings, memories and chats on disk |
 | `ask/docs.py` | Reading and searching your folders of documents |
 | `ask/attachments.py` | Reading files and images |
+| `ask/render.py` | Drawing markdown and math in the terminal |
 | `ask/cli.py` | Terminal interface and commands |
 
 The session reports events (tokens, tool calls, notices) to a UI object instead of printing, so the same core could drive a chat bot or web page.

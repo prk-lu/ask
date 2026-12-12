@@ -17,6 +17,7 @@ DEFAULT_SETTINGS = {
     "library": "",            # folder holding your folders of documents (see /library)
     "folder": "",             # the one the model can search right now (see /use)
     "engines": {},            # other model servers, e.g. Strata (see /engine)
+    "format": "rich",         # rich: render markdown and math; plain: simple text (see /format)
 }
 
 

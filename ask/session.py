@@ -26,6 +26,17 @@ class UI:
     def on_stopped(self): pass              # the user cancelled the answer
 
 
+FORMAT_RULES = {
+    "rich": ("Formatting: your replies are shown in a terminal that renders markdown and LaTeX. Use "
+             "markdown where it helps: short headings, bold for key terms, lists, tables and fenced code "
+             "blocks with the language named. Write math in LaTeX, $...$ inline or $$...$$ on its own "
+             "line. This replaces any earlier instruction to avoid markdown or formatting, but still "
+             "follow the user's wishes about length and tone."),
+    "plain": ("Reply in plain text only. Never use markdown: no asterisks, no pound-sign headings, no "
+              "bullet symbols, no tables, no backticks. Write in short normal paragraphs."),
+}
+
+
 class Session:
     def __init__(self, backend, settings, ui=None, autosave=False):
         self.backend = backend
@@ -59,8 +70,6 @@ class Session:
                 "current, recent or that you are not sure about, and always use calculate for "
                 "arithmetic. Otherwise answer from your own knowledge. When you use web results, "
                 "mention the source URLs.")
-        parts.append("Reply in plain text only. Never use markdown: no asterisks, no pound-sign "
-                     "headings, no bullet symbols, no tables, no backticks. Write in short normal paragraphs.")
         folder = self._folder_prompt(caps)
         if folder:
             parts.append(folder)
@@ -69,6 +78,7 @@ class Session:
             parts.append("Things the user asked you to remember:\n" + "\n".join(f"- {m}" for m in mem))
         if self.settings["system"]:
             parts.append("Extra instructions from the user: " + self.settings["system"])
+        parts.append(FORMAT_RULES.get(self.settings.get("format"), FORMAT_RULES["plain"]))
         return "\n\n".join(parts)
 
     def _folder_prompt(self, caps):

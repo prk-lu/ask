@@ -137,3 +137,21 @@ class TestClearScreen(CliTestCase):
         FakeOllama.replies = [say("first"), say("second")]
         self.chat("hello", "/clear", "again")
         self.assertEqual(len(FakeOllama.requests[1]["messages"]), 4)  # the chat carried on
+
+
+class TestFormat(CliTestCase):
+    def test_switching_formats_and_warnings(self):
+        storage.remember("keep answers simple, no markdown")
+        out = self.chat("/format", "/format rich", "/format plain")
+        self.assertIn("format is rich", out)
+        self.assertIn("memory 1 may ask for plain replies", out)
+        self.assertIn("plain text from now on", out)
+        self.assertEqual(storage.load_settings()["format"], "plain")
+
+    def test_system_prompt_follows_the_format(self):
+        session = self.make_session(format="rich")
+        self.assertIn("renders markdown and LaTeX", session.messages[0]["content"])
+        self.assertTrue(session.messages[0]["content"].endswith("length and tone."))  # after memories
+        session.settings["format"] = "plain"
+        session.refresh_system()
+        self.assertIn("Never use markdown", session.messages[0]["content"])
