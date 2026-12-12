@@ -75,14 +75,14 @@ class TestThinking(AskTestCase):
     def test_thinking_is_shown_but_not_kept(self):
         FakeOllama.models = {"fake:latest": ["completion", "tools", "thinking"]}
         FakeOllama.replies = [[{"message": {"thinking": "let me see"}}, {"message": {"content": "42"}}]]
-        s = self.make_session(think=True)
+        s = self.make_session(effort="high")
         s.ask("meaning of life?")
-        self.assertTrue(FakeOllama.requests[0]["think"])
+        self.assertIs(FakeOllama.requests[0]["think"], True)
         self.assertEqual(self.ui.thoughts, ["let me see"])
         self.assertEqual(s.messages[-1], {"role": "assistant", "content": "42"})
 
     def test_think_not_sent_to_models_without_it(self):
-        self.make_session(think=True).ask("hi")
+        self.make_session(effort="high").ask("hi")
         self.assertNotIn("think", FakeOllama.requests[0])
 
 
@@ -251,3 +251,40 @@ class TestSavedChats(AskTestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestEffortForOllama(AskTestCase):
+    def test_levels(self):
+        from ask.session import ollama_think
+        self.assertIs(ollama_think("auto", "qwen3.8:27b"), False)
+        self.assertIs(ollama_think("low", "qwen3.8:27b"), True)
+        self.assertEqual(ollama_think("low", "gpt-oss:20b"), "low")
+        self.assertEqual(ollama_think("extra", "gpt-oss:20b"), "high")
+
+
+class TestRepairingOldChats(AskTestCase):
+    def test_garbled_characters_are_fixed_on_load(self):
+        garbled = "2.3 °C, feels like −0.2 °C".encode("utf-8").decode("latin-1")
+        storage.save_chat("old", "weather", "x@strata", [{"role": "user", "content": "weather?"},
+                                                         {"role": "assistant", "content": garbled}])
+        s = self.make_session()
+        s.load("old")
+        self.assertEqual(s.messages[-1]["content"], "2.3 °C, feels like −0.2 °C")
+        self.assertEqual(s.last_answer, "2.3 °C, feels like −0.2 °C")
+
+    def test_normal_text_is_left_alone(self):
+        from ask.session import repair_text
+        for text in ("café and naïve", "σ = 5 MPa", "Â alone", "plain"):
+            self.assertEqual(repair_text(text), text)
+
+
+class TestInstructionsStayCurrent(AskTestCase):
+    def test_changes_apply_to_the_next_message(self):
+        s = self.make_session(format="plain")
+        s.settings["format"] = "rich"     # e.g. changed in another window, or a newer ask
+        storage.remember("I study chemistry")
+        s.ask("hi")
+        system = FakeOllama.requests[0]["messages"][0]["content"]
+        self.assertIn("renders markdown and LaTeX", system)
+        self.assertNotIn("Never use markdown", system)
+        self.assertIn("I study chemistry", system)

@@ -48,7 +48,7 @@ class TestChatMode(CliTestCase):
 
     def test_help_lists_every_command(self):
         out = self.chat("/help")
-        for name in ("/think", "/context", "/compact", "/remember", "/vision"):
+        for name in ("/think", "/search", "/context", "/compact", "/remember", "/vision"):
             self.assertIn(name, out)
 
     def test_unknown_and_incomplete_commands(self):
@@ -69,10 +69,33 @@ class TestSettingsCommands(CliTestCase):
         s = storage.load_settings()
         self.assertEqual((s["model"], s["ctx"]), ("fake", 4096))
 
-    def test_think_refused_without_support(self):
-        out = self.chat("/think on")
-        self.assertIn("doesn't support thinking", out)
-        self.assertFalse(storage.load_settings()["think"])
+    def test_think_on_a_model_that_cant(self):
+        self.assertIn("can't think", self.chat("/think on"))
+
+    def test_think_on_an_on_off_model(self):
+        FakeOllama.models = {"fake:latest": ["completion", "tools", "thinking"]}
+        out = self.chat("/think", "/think high", "/effort off", "/think turbo")
+        self.assertIn("thinking: off (default)", out)
+        self.assertIn("takes /think off|on", out)
+        self.assertIn("thinking: on (fake only has on or off)", out)  # high -> on
+        self.assertIn("thinking: off", out)                           # /effort still works
+        self.assertIn("fake takes /think off|on", out)                # turbo isn't a level
+        self.assertEqual(storage.load_settings()["effort"], "off")
+
+    def test_think_for_one_run_is_not_saved(self):
+        self.chat("/ctx 4096", args=["-t", "extra"])
+        self.assertEqual(storage.load_settings()["effort"], "auto")
+
+    def test_old_think_setting_becomes_effort(self):
+        storage.write_json(storage.config_file(), {"model": "fake", "think": True})
+        self.assertEqual(storage.load_settings()["effort"], "medium")
+
+    def test_search_and_its_short_name(self):
+        FakeOllama.replies = [say("found it"), say("found it again")]
+        from ask import tools
+        with mock.patch.object(tools.REGISTRY["web_search"], "func", return_value="results") as search:
+            self.chat("/search boats", "/s ships")
+        self.assertEqual(search.call_count, 2)
 
     def test_forget_all_asks_first(self):
         storage.remember("keep me")

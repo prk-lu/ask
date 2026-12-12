@@ -8,7 +8,7 @@ import re
 from . import __version__, context, docs, render, storage
 
 from .backend import BackendError, Engine, Router
-from .session import UI, Session
+from .session import EFFORTS, LEVELS, ON_OFF, UI, Session, normalize_think
 
 # ---------- colours ----------
 # Standard terminal colour codes. Turned off when output isn't a terminal (pipes, files,
@@ -46,6 +46,7 @@ USAGE = """\
   ask -f notes.pdf "..."     attach a file (repeat -f for more)
   ask -i photo.png "..."     attach an image
   ask -m MODEL ...           use a specific model this time
+  ask -t high "question"     think harder this time (on/off, or low to extra)
   ask -c                     continue your last chat
   ask -u MECH260 "..."       let the model search a folder of your files
   cmd | ask "question"       ask about piped text
@@ -189,7 +190,7 @@ class App:
     def __init__(self, session, overrides=None):
         self.session = session
         self.listing = []                 # chat ids, in the order /chats showed them
-        self.overrides = overrides or {}  # settings changed for this run only (-m, --think)
+        self.overrides = overrides or {}  # settings changed for this run only (-m, -e)
 
     @property
     def settings(self):
@@ -219,11 +220,14 @@ def command(name, usage, description, needs_arg=False):
     return register
 
 
+ALIASES = {"/s": "/search", "/effort": "/think"}  # short or other names that still work
+
+
 def confirm(question):
     return input(f"{question} [y/N] ").strip().lower() == "y"
 
 
-@command("/s", "QUESTION", "force a web search", needs_arg=True)
+@command("/search", "QUESTION", "search the web first, then answer (short: /s)", needs_arg=True)
 def cmd_search(app, arg):
     ask_with_cancel(app.session, arg, force_search=True)
 
@@ -328,12 +332,37 @@ def cmd_find(app, arg):
         print(paint(p.where, "cyan") + "\n  " + paint(snippet[:300] + ("..." if len(snippet) > 300 else ""), "dim"))
 
 
-@command("/think", "on|off", "let the model reason before answering")
+def think_label(value, options):
+    if value == "auto":
+        return "off (default)" if options == ON_OFF else "the model's default"
+    return value
+
+
+@command("/think", "[LEVEL]", "how much the model thinks first (options depend on the model)")
 def cmd_think(app, arg):
-    if not app.session.can("thinking"):
-        print(f"{app.settings['model']} doesn't support thinking. Models like Qwen3.8 do.")
-    else:
-        _toggle(app, "think", arg, "thinking")
+    model, options = app.settings["model"], app.session.think_options()
+    if options == ():
+        print(f"{model} can't think before answering. Models like Qwen3.8 and Qwen4 can")
+        return
+    if options is None:
+        engine, _ = app.session.backend.split(model)
+        print(f"{engine.name} sets the thinking level itself. Change it in its start command (/engine)")
+        return
+    if not arg:
+        print(f"thinking: {think_label(app.settings['effort'], options)}")
+        print(paint(f"  {model} takes /think {'|'.join(options)}"
+                    + ("  (more thinking: better answers to hard questions, but slower)" if options == LEVELS else ""), "dim"))
+        return
+    if arg not in EFFORTS:
+        raise RuntimeError(f"{model} takes /think {'|'.join(options)}")
+    value = normalize_think(arg, options)
+    app.settings["effort"] = value
+    app.overrides.pop("effort", None)
+    app.save_settings()
+    note = ""
+    if value != arg:
+        note = (f" ({model} only has on or off)" if options == ON_OFF else f" ({model}'s default level)")
+    print(f"thinking: {think_label(value, options)}{note}")
 
 
 @command("/stats", "on|off", "show speed after each reply")
@@ -481,7 +510,7 @@ def cmd_model(app, arg):
     extras = [f for f in ("tools", "vision", "thinking") if app.session.can(f)]
     print("now using " + paint(arg, "bold", "cyan") + (f" (can use: {', '.join(extras)})" if extras else ""))
     if not app.session.can("tools"):
-        print("  no tool calling: /s still works, but automatic search, reading, weather and math are off")
+        print("  no tool calling: /search still works, but automatic search, reading, weather and math are off")
 
 
 FORMAT_WORDS = re.compile(r"markdown|format|plain|simple|asterisk|\*\*|bold|bullet|heading", re.I)
@@ -562,7 +591,7 @@ def cmd_ps(app, arg):
               f"context {m.get('context_length', app.settings['ctx'])}")
 
 
-@command("/engine", "[add|remove|start|stop] ...", "other model servers ask can use, e.g. Strata")
+@command("/engine", "[add|remove|start|stop] ...", "other model programs on this machine, e.g. Strata")
 def cmd_engine(app, arg):
     words = shlex.split(arg)
     engines = app.settings["engines"]
@@ -634,7 +663,7 @@ def cmd_settings(app, arg):
     print(f"model     {s['model']}  (can use: {', '.join(app.session.caps) or 'unknown'})")
     print(f"images    {s['vision_model'] or '(picked automatically)'}")
     print(f"context   {s['ctx']}")
-    print(f"thinking  {'on' if s['think'] else 'off'}")
+    print(f"thinking  {think_label(s['effort'], app.session.think_options() or ON_OFF)}")
     print(f"stats     {'on' if s['stats'] else 'off'}")
     print(f"system    {s['system'] or '(none)'}")
     print(f"format    {s['format']}")
@@ -656,6 +685,7 @@ def cmd_help(app, arg):
 def run_command(app, line):
     name, _, arg = line.partition(" ")
     arg = arg.strip()
+    name = ALIASES.get(name, name)
     if name in ("/bye", "/exit", "/quit"):
         return False
     entry = COMMANDS.get(name)
@@ -685,7 +715,8 @@ def parse_args(argv):
     p.add_argument("-i", "--image", action="append", default=[], help="attach an image")
     p.add_argument("-c", "--continue", dest="resume", action="store_true", help="continue your last chat")
     p.add_argument("-u", "--use", metavar="FOLDER", help="let the model search this folder of your files (this run)")
-    p.add_argument("--think", action="store_true", help="let the model reason first (this run)")
+    p.add_argument("-t", "--think", nargs="?", const="on", choices=EFFORTS, metavar="LEVEL",
+                   help="think first (this run): on, off, or low to extra on models with levels")
     p.add_argument("--version", action="version", version=f"ask {__version__}")
     return p.parse_args(argv)
 
@@ -697,7 +728,7 @@ def main(argv=None):
     if args.model:
         overrides["model"], settings["model"] = settings["model"], args.model
     if args.think:
-        overrides["think"], settings["think"] = settings["think"], True
+        overrides["effort"], settings["effort"] = settings["effort"], args.think
 
     one_shot = bool(args.question)
     session = Session(Router(OLLAMA_URL, settings["engines"]), settings, TerminalUI(settings), autosave=not one_shot)
@@ -736,7 +767,8 @@ def main(argv=None):
     elif session.folder_path():
         print(paint("searching your folder ", "dim") + paint(docs.display_name(settings), "cyan"))
     print(paint("chatting with ", "dim") + paint(settings["model"], "bold", "cyan")
-          + paint(f" (context {session.ctx()}). /help for commands.", "dim"))
+          + paint(f" (context {session.ctx()}" + (f", thinking {settings['effort']}" if settings["effort"] != "auto" else "")
+                  + "). /help for commands.", "dim"))
     while True:
         try:
             line = input("\n" + prompt_text()).strip()

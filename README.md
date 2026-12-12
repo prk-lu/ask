@@ -14,7 +14,7 @@ I wanted to run AI models on my own homelab and use them from the terminal. Loca
 - Long chats are summarized automatically so they never overflow the context window
 - Chats save automatically and can be listed, resumed or deleted
 - Memories and custom instructions that apply to every chat
-- Thinking mode for reasoning models, speed stats, and copy-to-clipboard over SSH
+- One `/think` command for reasoning models: on/off, or off to extra on models with levels. Plus speed stats and copy-to-clipboard over SSH
 - Replies are drawn as formatted markdown (headings, lists, tables, highlighted code) with math turned into readable Unicode, e.g. `\frac{PL^3}{3EI}` becomes (P L³)/(3 E I). `/format plain` switches back to simple text
 - Press Esc to stop a reply mid-answer
 - No API keys needed
@@ -22,12 +22,12 @@ I wanted to run AI models on my own homelab and use them from the terminal. Loca
 ## Commands
 | Command | Description |
 |---|---|
-| `/s question` | Force a web search |
+| `/search question` (or `/s`) | Search the web first, then answer |
 | `/file PATH` / `/img PATH` | Attach a file or image to your next message |
 | `/library PATH` | Set the folder that holds your folders of documents |
 | `/use FOLDER\|all\|off` | Let the model search one of those folders |
 | `/find WORDS` | Search the folder yourself and see the best matches |
-| `/think on\|off` | Let the model reason before answering |
+| `/think [LEVEL]` | How much the model thinks first: `on\|off`, or `off` to `extra` on models with levels (like Qwen4) |
 | `/format rich\|plain` | Formatted markdown and math, or plain text |
 | `/context` / `/compact` | See how full the context is, or summarize now |
 | `/remember TEXT`, `/memory`, `/forget N\|all` | Manage memories |
@@ -79,7 +79,8 @@ The session reports events (tokens, tool calls, notices) to a UI object instead 
 pip install -e .
 ask                       # chat
 ask "question"            # one question
-ask -s "question"         # force a search
+ask -s "question"         # search the web first
+ask -t high "question"    # think harder this time
 ask -f notes.pdf "..."    # ask about a file
 ask -u MECH260 "..."      # ask about a folder of your files
 ask -c                    # continue your last chat

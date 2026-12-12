@@ -15,11 +15,12 @@ class FakeOpenAI(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.0"  # one request per connection, so none are left open at the end
     up = True
     vision = False
+    refuse_effort = False  # act like a server that rejects reasoning_effort
     replies, requests = [], []
 
     @classmethod
     def reset(cls):
-        cls.up, cls.vision, cls.replies, cls.requests = True, False, [], []
+        cls.up, cls.vision, cls.refuse_effort, cls.replies, cls.requests = True, False, False, [], []
 
     def _send(self, status, body, kind="application/json"):
         self.send_response(status)
@@ -43,9 +44,13 @@ class FakeOpenAI(BaseHTTPRequestHandler):
         body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
         if not FakeOpenAI.up:
             return self._send(503, b"down")
+        if FakeOpenAI.refuse_effort and "reasoning_effort" in body:
+            return self._send(400, b'{"error": "unknown field reasoning_effort"}')
         FakeOpenAI.requests.append(body)
         chunks = FakeOpenAI.replies.pop(0) if FakeOpenAI.replies else oa_say("ok")
-        stream = b"".join(b"data: " + json.dumps(c).encode() + b"\n\n" for c in chunks) + b"data: [DONE]\n\n"
+        # raw UTF-8 and no charset in the header, like Strata sends
+        stream = b"".join(b"data: " + json.dumps(c, ensure_ascii=False).encode() + b"\n\n" for c in chunks)
+        stream += b"data: [DONE]\n\n"
         self._send(200, stream, "text/event-stream")
 
     def log_message(self, *args):
@@ -120,6 +125,25 @@ class TestTranslation(EngineTestCase):
         self.assertEqual([(e["type"], e.get("text")) for e in events[:2]], [("thinking", "hmm"), ("token", "Hi")])
         self.assertEqual(events[-1]["stats"]["eval_count"], 3)
         self.assertTrue(FakeOpenAI.requests[0]["stream"])
+
+    def test_non_english_characters_survive(self):
+        FakeOpenAI.replies = [oa_say("2.3 °C, feels like −0.2 °C — σ = 5 MPa")]
+        events = list(OpenAICompat(self.url).chat("qwen4-test", [{"role": "user", "content": "weather"}]))
+        self.assertEqual(events[0]["text"], "2.3 °C, feels like −0.2 °C — σ = 5 MPa")
+
+    def test_effort_is_sent_and_dropped_if_refused(self):
+        client = OpenAICompat(self.url, "strata")
+        list(client.chat("qwen4-test", [{"role": "user", "content": "hi"}], effort="extra"))
+        self.assertEqual(FakeOpenAI.requests[-1]["reasoning_effort"], "xhigh")
+        list(client.chat("qwen4-test", [{"role": "user", "content": "hi"}], effort="auto"))
+        self.assertNotIn("reasoning_effort", FakeOpenAI.requests[-1])
+        FakeOpenAI.refuse_effort = True
+        events = list(client.chat("qwen4-test", [{"role": "user", "content": "hi"}], effort="low"))
+        self.assertEqual(events[0]["type"], "notice")
+        self.assertEqual(events[1]["text"], "ok")  # asked again without it
+        self.assertTrue(client.config["no_effort"])
+        list(client.chat("qwen4-test", [{"role": "user", "content": "hi"}], effort="low"))
+        self.assertNotIn("reasoning_effort", FakeOpenAI.requests[-1])  # not tried again
 
     def test_tool_call_arguments_in_pieces(self):
         FakeOpenAI.replies = [oa_call("calculate", expression="17*23")]
@@ -256,6 +280,16 @@ class TestEngineCommands(EngineTestCase):
         out = self.chat("hello")  # next time it starts the engine on its own
         self.assertIn("starting strata", out)
         self.assertTrue(FakeOpenAI.up)
+
+    def test_think_levels_on_an_engine(self):
+        add = f"/engine add strata {self.url} --start {shlex.quote(self.hit('/_up'))}"
+        out = self.chat(add, "/model strata", "/think", "/think on", "/think extra")
+        self.assertIn("takes /think off|low|medium|high|extra", out)
+        self.assertIn("thinking: the model's default", out)   # on -> its default level
+        self.assertIn("thinking: extra", out)
+        FakeOpenAI.replies = [oa_say("deep thoughts")]
+        self.chat("why?")
+        self.assertEqual(FakeOpenAI.requests[-1]["reasoning_effort"], "xhigh")
 
     def test_bad_engine_input(self):
         out = self.chat("/engine add strata", "/engine stop nope", f"/engine add strata {self.url}",

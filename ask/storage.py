@@ -11,7 +11,7 @@ DEFAULT_SETTINGS = {
     "model": "gemma-plain",   # model used for chats
     "vision_model": "",       # used for messages with images when the main model can't read images
     "ctx": 8192,              # context length in tokens
-    "think": False,           # let reasoning models think before answering
+    "effort": "auto",         # how hard reasoning models think: auto, off, low, medium, high, extra
     "stats": True,            # show speed after each reply
     "system": "",             # extra instructions added to every chat
     "library": "",            # folder holding your folders of documents (see /library)
@@ -66,6 +66,8 @@ def load_settings():
     settings = copy.deepcopy(DEFAULT_SETTINGS)
     saved = read_json(config_file(), {})
     settings.update({k: v for k, v in saved.items() if k in DEFAULT_SETTINGS})
+    if saved.get("think") and "effort" not in saved:  # from before effort levels existed
+        settings["effort"] = "medium"
     if os.getenv("ASK_MODEL"):
         settings["model"] = os.environ["ASK_MODEL"]
     return settings

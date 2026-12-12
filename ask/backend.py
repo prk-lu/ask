@@ -8,7 +8,7 @@ Router        what the rest of ask talks to: sends each model to the right serve
 
 Models on an engine are named MODEL@ENGINE, e.g. qwen4-35b-a3b-compact@strata.
 """
-import json, os, shlex, subprocess, time
+import json, os, re, shlex, subprocess, time
 import requests
 
 from . import storage
@@ -137,9 +137,13 @@ def to_openai(messages):
     return out
 
 
+EFFORT_NAMES = {"off": "none", "extra": "xhigh"}  # ask's levels -> reasoning_effort values
+
+
 class OpenAICompat:
-    def __init__(self, url, name="server", api_key=None):
+    def __init__(self, url, name="server", api_key=None, config=None):
         self.url, self.name, self.api_key = url.rstrip("/"), name, api_key
+        self.config = config if config is not None else {}  # remembers if effort isn't accepted
 
     def _headers(self):
         return {"Authorization": f"Bearer {self.api_key}"} if self.api_key else {}
@@ -165,21 +169,36 @@ class OpenAICompat:
         except (requests.RequestException, ValueError):
             return False
 
-    def chat(self, model, messages, ctx=None, tools=None, think=None):
-        """Same events as Ollama.chat. The server sets its own context length, so ctx is unused."""
+    def chat(self, model, messages, ctx=None, tools=None, think=None, effort=None):
+        """Same events as Ollama.chat, plus {"type": "notice"}. The server sets its own context
+        length, so ctx is unused. effort (low, medium...) is sent as reasoning_effort."""
         body = {"model": model, "messages": to_openai(messages), "stream": True,
                 "stream_options": {"include_usage": True}}
         if tools:
             body["tools"] = tools
+        if effort and effort not in ("auto", "on") and not self.config.get("no_effort"):
+            body["reasoning_effort"] = EFFORT_NAMES.get(effort, effort)
         usage, calls, pieces = {}, {}, 0
         started = first = None
         try:
-            with requests.post(f"{self.url}/v1/chat/completions", json=body, headers=self._headers(),
-                               stream=True, timeout=600) as r:
+            r = requests.post(f"{self.url}/v1/chat/completions", json=body, headers=self._headers(),
+                              stream=True, timeout=600)
+            if r.status_code in (400, 422) and "reasoning_effort" in body and \
+                    re.search(r"reasoning|effort", r.text, re.I):
+                r.close()  # this server doesn't take it: remember, and ask again without
+                self.config["no_effort"] = True
+                del body["reasoning_effort"]
+                yield {"type": "notice", "text": f"{self.name} doesn't accept an effort level per message, "
+                                                 "so it uses its own setting (see its start command)"}
+                r = requests.post(f"{self.url}/v1/chat/completions", json=body, headers=self._headers(),
+                                  stream=True, timeout=600)
+            with r:
                 if r.status_code != 200:
                     raise BackendError(f"{self.name} said: {r.text.strip()[:300]}")
                 started = time.time()
-                for line in r.iter_lines(decode_unicode=True):
+                for raw in r.iter_lines():
+                    # always UTF-8: without a charset, requests would guess Latin-1 and turn ° into Â°
+                    line = raw.decode("utf-8", errors="replace")
                     if not line or not line.startswith("data:"):
                         continue
                     data = line[5:].strip()
@@ -237,7 +256,7 @@ class Engine:
 
     def __init__(self, name, config):
         self.name, self.config = name, config
-        self.client = OpenAICompat(config["url"], name, config.get("api_key"))
+        self.client = OpenAICompat(config["url"], name, config.get("api_key"), config)
 
     def models(self):
         """Models it serves now, or the ones it served last time if it's off."""
@@ -399,10 +418,12 @@ class Router:
                     yield f"stopping {other.name} to free the GPU"
                     other.stop()
 
-    def chat(self, model, messages, ctx, tools=None, think=None):
+    takes_effort = True
+
+    def chat(self, model, messages, ctx, tools=None, think=None, effort=None):
         engine, mid = self.split(model)
         if engine:
-            return engine.client.chat(mid, messages, ctx, tools, think)
+            return engine.client.chat(mid, messages, ctx, tools, effort=effort)
         return self.ollama.chat(model, messages, ctx, tools, think)
 
     def complete(self, model, messages, ctx):

@@ -3,7 +3,7 @@
 Session never prints. It reports what happens to a UI object (on_token, on_tool, ...),
 so the same core can drive the terminal, a chat bot or a web page.
 """
-import datetime, os
+import datetime, os, re
 from contextlib import closing
 
 from . import context, docs, storage, tools
@@ -24,6 +24,40 @@ class UI:
     def on_reply_end(self, stats): pass     # the answer finished (stats from Ollama)
     def on_notice(self, text): pass         # something worth telling the user
     def on_stopped(self): pass              # the user cancelled the answer
+
+
+EFFORTS = ("auto", "on", "off", "low", "medium", "high", "extra")  # everything the setting can hold
+LEVELS = ("off", "low", "medium", "high", "extra")   # for models with thinking levels
+ON_OFF = ("off", "on")                               # for models that only switch it on or off
+
+
+def normalize_think(choice, options):
+    """Fit what the user typed to what the model offers: 'high' on an on/off model means on,
+    'on' on a model with levels means its default level."""
+    if options == ON_OFF:
+        return choice if choice in ("off", "auto") else "on"
+    if options == LEVELS and choice == "on":
+        return "auto"
+    return choice
+
+
+def ollama_think(effort, model):
+    """Ollama's think option: most models only switch thinking on or off, but gpt-oss takes levels."""
+    if effort in ("auto", "off"):
+        return False
+    if "gpt-oss" in model:
+        return {"extra": "high"}.get(effort, effort)
+    return True
+
+
+def repair_text(text):
+    """Undo text garbled by reading UTF-8 as Latin-1 (° saved as Â°), from ask 0.6.0's engine bug."""
+    if not isinstance(text, str) or not re.search("[\u00c2-\u00f4][\u0080-\u00bf]", text):
+        return text
+    try:
+        return text.encode("latin-1").decode("utf-8")
+    except (UnicodeEncodeError, UnicodeDecodeError):
+        return text  # not that kind of garbling, leave it alone
 
 
 FORMAT_RULES = {
@@ -114,6 +148,17 @@ class Session:
             for note in prepare(model):
                 self.ui.on_notice(note)
 
+    def think_options(self):
+        """What /think offers for the current model: LEVELS, ON_OFF, () if it can't think,
+        or None if its server fixes the level itself."""
+        model = self.settings["model"]
+        engine, _ = getattr(self.backend, "split", lambda m: (None, m))(model)
+        if engine:
+            return None if engine.config.get("no_effort") else LEVELS
+        if not self.can("thinking"):
+            return ()
+        return LEVELS if "gpt-oss" in model else ON_OFF
+
     def ctx(self):
         """Context length to use: your setting, capped at what the model's server allows."""
         limit = getattr(self.backend, "context_limit", lambda m: None)(self.settings["model"])
@@ -131,7 +176,9 @@ class Session:
     def load(self, chat_id):
         data = storage.load_chat(chat_id)
         self.new()
-        self.chat_id, self.title = chat_id, data.get("title", "")
+        self.chat_id, self.title = chat_id, repair_text(data.get("title", ""))
+        for m in data["messages"]:
+            m["content"] = repair_text(m.get("content", ""))
         self.messages += data["messages"]
         replies = [m for m in data["messages"] if m["role"] == "assistant" and m.get("content")]
         self.last_answer = replies[-1]["content"] if replies else ""
@@ -280,6 +327,7 @@ class Session:
     # ---------- asking ----------
 
     def ask(self, question, force_search=False):
+        self.refresh_system()  # so format, memories, folder and the date are always current
         if not self.title:
             self.title = " ".join(question.split())[:60]
         whole_folder = any(p.get("from_folder") for p in self.pending)
@@ -352,12 +400,13 @@ class Session:
     def _stream(self, model, caps):
         self._partial = ""
         text, calls, stats = "", [], {}
-        think = self.settings["think"] if self.can("thinking", caps) else None
+        think = ollama_think(self.settings["effort"], model) if self.can("thinking", caps) else None
+        extra = {"effort": self.settings["effort"]} if getattr(self.backend, "takes_effort", False) else {}
         self._prepare(model)
         if model != self.settings["model"]:
             self.messages[0] = {"role": "system", "content": self.system_prompt(caps)}
         stream = self.backend.chat(model, self.messages, self.ctx(),
-                                   tools=self.tool_schemas(caps), think=think)
+                                   tools=self.tool_schemas(caps), think=think, **extra)
         try:
             with closing(stream):
                 for event in stream:
@@ -371,6 +420,8 @@ class Session:
                         calls += event["calls"]
                     elif event["type"] == "done":
                         stats = event["stats"]
+                    elif event["type"] == "notice":
+                        self.ui.on_notice(event["text"])
         finally:
             if model != self.settings["model"]:
                 self.refresh_system()
